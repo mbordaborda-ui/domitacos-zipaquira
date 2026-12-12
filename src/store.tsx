@@ -4,12 +4,15 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import {
   createInitialState,
   DELIVERY_FEE,
+  seedReviews,
+  STORE,
   tableZone,
 } from "./data";
 import type {
@@ -19,18 +22,112 @@ import type {
   OrderStatus,
   PaymentMethod,
   Product,
+  Review,
   Role,
   ServiceType,
   StaffMember,
+  StoreInfo,
   TableOrderInput,
   Theme,
 } from "./types";
 import { cartCount } from "./lib";
+import { dataMode, supabase } from "./db/client";
+import {
+  confirmWhatsappRemote,
+  deleteProductRemote,
+  ensureClientSession,
+  fetchBusinessSettings,
+  fetchOrders,
+  fetchProducts,
+  fetchReviews,
+  fetchStaff,
+  getCustomerSession,
+  getStaffSession,
+  insertReviewRemote,
+  insertStaffRemote,
+  payOrderRemote,
+  payTableRemote,
+  placeOrderRemote,
+  placeTableOrderRemote,
+  releaseTableRemote,
+  reopenTableRemote,
+  requestPasswordResetRemote,
+  roleCanAccess,
+  setProductAvailabilityRemote,
+  setStaffStatusRemote,
+  signInCustomerRemote,
+  signInStaff,
+  signInUnifiedRemote,
+  signOutStaff,
+  signUpCustomerRemote,
+  updateBusinessSettingsRemote,
+  updateOrderStatusRemote,
+  updatePasswordRemote,
+  upsertProductRemote,
+  type CustomerSession,
+  type StaffSession,
+} from "./db/api";
 
 const STORAGE_KEY = "domitacos-demo-v2";
+const UI_STORAGE_KEY = "domitacos-ui-v1";
+const STORE_INFO_KEY = "domitacos-store-v1";
+const DB_ERROR_EVENT = "domitacos:db-error";
+
+function loadStoreInfo(): StoreInfo {
+  try {
+    const saved = window.localStorage.getItem(STORE_INFO_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved) as Partial<StoreInfo>;
+      return {
+        name: parsed.name?.trim() || STORE.name,
+        address: parsed.address?.trim() || STORE.address,
+        city: parsed.city?.trim() || STORE.city,
+        phone: parsed.phone?.trim() || STORE.phone,
+        hours: parsed.hours?.trim() || STORE.hours,
+      };
+    }
+  } catch {
+    // Si falla la lectura, se usa la configuración por defecto.
+  }
+  return { ...STORE };
+}
+
+interface SignInResult {
+  ok: boolean;
+  error?: string;
+}
+
+interface CustomerAuthResult extends SignInResult {
+  needsConfirmation?: boolean;
+}
 
 interface AppContextValue {
   state: AppState;
+  /** false mientras se cargan los datos de Supabase. */
+  ready: boolean;
+  storeInfo: StoreInfo;
+  updateStoreInfo: (info: StoreInfo) => Promise<void>;
+  staffSession: StaffSession | null;
+  customerSession: CustomerSession | null;
+  authBusy: boolean;
+  authOpen: boolean;
+  openAuth: () => void;
+  closeAuth: () => void;
+  authenticate: (email: string, password: string) => Promise<SignInResult>;
+  signIn: (email: string, password: string) => Promise<SignInResult>;
+  signOut: () => Promise<void>;
+  signInCustomer: (
+    email: string,
+    password: string,
+  ) => Promise<CustomerAuthResult>;
+  signUpCustomer: (
+    fullName: string,
+    email: string,
+    password: string,
+  ) => Promise<CustomerAuthResult>;
+  signOutCustomer: () => Promise<void>;
+  requestPasswordReset: (email: string) => Promise<SignInResult>;
+  updatePassword: (password: string) => Promise<SignInResult>;
   productById: (id: string) => Product | undefined;
   activeOrder: Order | undefined;
   cartItems: number;
@@ -42,23 +139,54 @@ interface AppContextValue {
   setCartQuantity: (productId: string, quantity: number, notes?: string) => void;
   removeCartLine: (productId: string, notes?: string) => void;
   clearCart: () => void;
-  placeOrder: (customer: CustomerDetails, payment: PaymentMethod) => Order | null;
-  placeTableOrder: (input: TableOrderInput) => Order | null;
-  releaseTable: (tableNumber: number) => boolean;
-  payTable: (tableNumber: number, method: PaymentMethod) => number;
-  reopenTable: (tableNumber: number) => boolean;
-  updateOrderStatus: (orderId: string, status: OrderStatus, courier?: string) => void;
-  saveProduct: (product: Product) => void;
-  deleteProduct: (id: string) => void;
-  toggleProductAvailability: (id: string) => void;
-  addStaffMember: (member: StaffMember) => void;
-  toggleStaffStatus: (id: string) => void;
+  placeOrder: (
+    customer: CustomerDetails,
+    payment: PaymentMethod,
+    tip?: number,
+  ) => Promise<Order | null>;
+  placeTableOrder: (input: TableOrderInput) => Promise<Order | null>;
+  releaseTable: (tableNumber: number) => Promise<boolean>;
+  payTable: (tableNumber: number, method: PaymentMethod) => Promise<number>;
+  payOrder: (orderId: string, method: PaymentMethod) => Promise<number>;
+  confirmOrderWhatsApp: (orderId: string) => Promise<void>;
+  reopenTable: (tableNumber: number) => Promise<boolean>;
+  updateOrderStatus: (
+    orderId: string,
+    status: OrderStatus,
+    courier?: string,
+  ) => Promise<void>;
+  saveProduct: (product: Product) => Promise<void>;
+  deleteProduct: (id: string) => Promise<void>;
+  toggleProductAvailability: (id: string) => Promise<void>;
+  addStaffMember: (member: StaffMember) => Promise<void>;
+  toggleStaffStatus: (id: string) => Promise<void>;
+  addReview: (review: Omit<Review, "id" | "createdAt">) => Promise<void>;
   resetDemo: () => void;
+  refreshData: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
-function loadState(): AppState {
+function messageFrom(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as { message: unknown }).message);
+  }
+  return "No se pudo conectar con la base de datos.";
+}
+
+function reportDbError(error: unknown): void {
+  console.error("[DomiTacos]", error);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent<string>(DB_ERROR_EVENT, { detail: messageFrom(error) }),
+    );
+  }
+}
+
+// ── Estado local (modo localStorage) ────────────────────────────────────────
+
+function loadLocalState(): AppState {
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved) {
@@ -73,6 +201,7 @@ function loadState(): AppState {
         return {
           ...parsed,
           theme: parsed.theme === "dark" ? "dark" : "light",
+          reviews: Array.isArray(parsed.reviews) ? parsed.reviews : seedReviews,
           // La cocina ahora trabaja con dos estados: pendiente y listo.
           // Las comandas antiguas que quedaron "en preparación" vuelven a pendientes.
           // El domicilio tiene una tarifa fija de $6.000.
@@ -81,11 +210,12 @@ function loadState(): AppState {
               order.status === "preparing" ? ("pending" as const) : order.status;
             const deliveryFee =
               order.serviceType === "dine_in" ? 0 : DELIVERY_FEE;
+            const tip = Math.max(0, order.tip ?? 0);
             return {
               ...order,
               status,
               deliveryFee,
-              total: order.subtotal + deliveryFee,
+              total: order.subtotal + deliveryFee + tip,
             };
           }),
         };
@@ -97,20 +227,563 @@ function loadState(): AppState {
   return createInitialState();
 }
 
-export function AppProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AppState>(loadState);
+// ── Estado de interfaz (modo Supabase) ──────────────────────────────────────
+// El carrito, el tema y el pedido activo son del navegador; el resto vive en
+// Postgres. Así la app no pisa la base con datos de demostración.
 
+interface UiSnapshot {
+  cart: AppState["cart"];
+  customer: CustomerDetails;
+  activeOrderId: string | null;
+  role: Role;
+  theme: Theme;
+}
+
+function blankState(): AppState {
+  return {
+    products: [],
+    orders: [],
+    cart: [],
+    customer: {
+      name: "",
+      phone: "",
+      serviceType: "delivery",
+      address: "",
+      addressNotes: "",
+    },
+    activeOrderId: null,
+    role: "client",
+    theme: "light",
+    staff: [],
+    reviews: [],
+  };
+}
+
+function loadUiState(): AppState {
+  const base = blankState();
+  try {
+    const saved = window.localStorage.getItem(UI_STORAGE_KEY);
+    if (!saved) return base;
+    const parsed = JSON.parse(saved) as Partial<UiSnapshot>;
+    return {
+      ...base,
+      cart: Array.isArray(parsed.cart) ? parsed.cart : base.cart,
+      customer:
+        parsed.customer && typeof parsed.customer === "object"
+          ? { ...base.customer, ...parsed.customer }
+          : base.customer,
+      activeOrderId:
+        typeof parsed.activeOrderId === "string" ? parsed.activeOrderId : null,
+      role: isRole(parsed.role) ? parsed.role : "client",
+      theme: parsed.theme === "dark" ? "dark" : "light",
+    };
+  } catch {
+    return base;
+  }
+}
+
+function isRole(value: unknown): value is Role {
+  return (
+    value === "client" ||
+    value === "admin" ||
+    value === "kitchen" ||
+    value === "mesero" ||
+    value === "delivery" ||
+    value === "superadmin"
+  );
+}
+
+function initialState(): AppState {
+  return dataMode === "supabase" ? loadUiState() : loadLocalState();
+}
+
+// ── Provider ────────────────────────────────────────────────────────────────
+
+export function AppProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<AppState>(initialState);
+  const [ready, setReady] = useState(dataMode === "local");
+  const [staffSession, setStaffSession] = useState<StaffSession | null>(null);
+  const [customerSession, setCustomerSession] = useState<CustomerSession | null>(
+    null,
+  );
+  const [storeInfo, setStoreInfo] = useState<StoreInfo>(loadStoreInfo);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const hydrated = useRef(false);
+
+  // Persistencia: en local se guarda todo; en Supabase solo la interfaz.
   useEffect(() => {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (dataMode === "local") {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } else {
+        const snapshot: UiSnapshot = {
+          cart: state.cart,
+          customer: state.customer,
+          activeOrderId: state.activeOrderId,
+          role: state.role,
+          theme: state.theme,
+        };
+        window.localStorage.setItem(UI_STORAGE_KEY, JSON.stringify(snapshot));
+      }
     } catch {
       // Persistence is a convenience; the prototype still works without it.
     }
   }, [state]);
 
-  const setRole = useCallback((role: Role) => {
-    setState((prev) => ({ ...prev, role }));
+  const refreshProducts = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    try {
+      const products = await fetchProducts();
+      setState((prev) => ({ ...prev, products }));
+    } catch (error) {
+      reportDbError(error);
+    }
   }, []);
+
+  const refreshOrders = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    try {
+      const orders = await fetchOrders();
+      setState((prev) => ({ ...prev, orders }));
+    } catch (error) {
+      reportDbError(error);
+    }
+  }, []);
+
+  const refreshStaff = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    try {
+      const staff = await fetchStaff();
+      setState((prev) => ({ ...prev, staff }));
+    } catch (error) {
+      reportDbError(error);
+    }
+  }, []);
+
+  const refreshReviews = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    try {
+      const reviews = await fetchReviews();
+      setState((prev) => ({ ...prev, reviews }));
+    } catch (error) {
+      reportDbError(error);
+    }
+  }, []);
+
+  const refreshData = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    const session = staffSession ?? (await getStaffSession());
+    if (session && !staffSession) setStaffSession(session);
+    const [products, reviews, orders, staff] = await Promise.all([
+      fetchProducts(),
+      fetchReviews(),
+      fetchOrders(),
+      session ? fetchStaff() : Promise.resolve([] as StaffMember[]),
+    ]);
+    setState((prev) => ({ ...prev, products, reviews, orders, staff }));
+  }, [staffSession]);
+
+  // Carga inicial de Supabase.
+  useEffect(() => {
+    if (dataMode !== "supabase" || hydrated.current) return;
+    hydrated.current = true;
+
+    (async () => {
+      try {
+        const session = await getStaffSession();
+        if (session) {
+          setStaffSession(session);
+          // La credencial define el panel: al recargar, el personal vuelve a su
+          // vista asignada en lugar de quedar en la tienda.
+          setState((prev) => ({ ...prev, role: session.role }));
+        }
+        else {
+          // Un cliente con cuenta inicia sesión persistente; si no, se usa la
+          // sesión anónima para que la tienda siga funcionando.
+          const customer = await getCustomerSession().catch(() => null);
+          if (customer) setCustomerSession(customer);
+          else {
+            // Si el acceso anónimo está desactivado, el menú público debe verse
+            // igual: solo fallará la creación de pedidos, con un aviso claro.
+            try {
+              await ensureClientSession();
+            } catch (error) {
+              reportDbError(error);
+            }
+          }
+        }
+
+        const settings = await fetchBusinessSettings().catch(() => null);
+        if (settings) {
+          setStoreInfo((prev) => ({
+            ...prev,
+            name: settings.name || prev.name,
+            address: settings.address || prev.address,
+            phone: settings.phone || prev.phone,
+            hours: settings.hours || prev.hours,
+          }));
+        }
+
+        const [products, reviews, orders, staff] = await Promise.all([
+          fetchProducts(),
+          fetchReviews(),
+          fetchOrders(),
+          session ? fetchStaff() : Promise.resolve([] as StaffMember[]),
+        ]);
+
+        setState((prev) => {
+          // Si el usuario ya pidió algo mientras cargaba, no lo pisamos.
+          const pendingRemote = prev.orders.filter(
+            (order) => !orders.some((item) => item.id === order.id),
+          );
+          return {
+            ...prev,
+            products,
+            reviews,
+            orders: [...pendingRemote, ...orders],
+            staff,
+          };
+        });
+      } catch (error) {
+        reportDbError(error);
+      } finally {
+        setReady(true);
+      }
+    })();
+  }, []);
+
+  // Realtime: cocina, mesero y cliente ven los cambios sin recargar.
+  useEffect(() => {
+    if (dataMode !== "supabase" || !ready || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel(`domitacos-${Math.random().toString(36).slice(2)}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "orders" },
+        () => {
+          void refreshOrders();
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "order_items" },
+        () => {
+          void refreshOrders();
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "products" },
+        () => {
+          void refreshProducts();
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "reviews" },
+        () => {
+          void refreshReviews();
+        },
+      );
+
+    // Staff rows are protected by staff-only RLS, so only authenticated team
+    // sessions subscribe to roster/status changes.
+    if (staffSession) {
+      channel.on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "staff" },
+        () => {
+          void refreshStaff();
+        },
+      );
+    }
+
+    channel.subscribe();
+
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [ready, staffSession, refreshOrders, refreshProducts, refreshReviews, refreshStaff]);
+
+  const signIn = useCallback(async (email: string, password: string) => {
+    if (dataMode !== "supabase") return { ok: true };
+    setAuthBusy(true);
+    try {
+      const session = await signInStaff(email, password);
+      setCustomerSession(null);
+      setStaffSession(session);
+      setState((prev) => ({ ...prev, role: session.role }));
+      const [staff, orders, products, reviews] = await Promise.all([
+        fetchStaff(),
+        fetchOrders(),
+        fetchProducts(),
+        fetchReviews(),
+      ]);
+      setState((prev) => ({ ...prev, staff, orders, products, reviews }));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: messageFrom(error) };
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const signOut = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    setAuthBusy(true);
+    try {
+      await signOutStaff();
+      setStaffSession(null);
+      setCustomerSession(null);
+      setState((prev) => ({ ...prev, role: "client", staff: [] }));
+      await ensureClientSession();
+      const [orders, reviews] = await Promise.all([fetchOrders(), fetchReviews()]);
+      setState((prev) => ({ ...prev, orders, reviews }));
+    } catch (error) {
+      reportDbError(error);
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const applyCustomerSession = useCallback(
+    async (session: CustomerSession) => {
+      setCustomerSession(session);
+      setStaffSession(null);
+      setAuthOpen(false);
+      try {
+        const [orders, products, reviews] = await Promise.all([
+          fetchOrders(),
+          fetchProducts(),
+          fetchReviews(),
+        ]);
+        const active =
+          orders.find((order) => order.status !== "delivered") ?? orders[0];
+        setState((prev) => ({
+          ...prev,
+          role: "client",
+          orders,
+          products,
+          reviews,
+          activeOrderId: active?.id ?? null,
+        }));
+      } catch (error) {
+        reportDbError(error);
+        setState((prev) => ({ ...prev, role: "client" }));
+      }
+    },
+    [],
+  );
+
+  const updateStoreInfo = useCallback(async (info: StoreInfo) => {
+    if (dataMode === "supabase") {
+      await updateBusinessSettingsRemote({
+        name: info.name,
+        address: info.address,
+        phone: info.phone,
+        hours: info.hours,
+      });
+    } else {
+      try {
+        window.localStorage.setItem(STORE_INFO_KEY, JSON.stringify(info));
+      } catch {
+        // La preferencia es una comodidad; no bloquea el cambio en pantalla.
+      }
+    }
+    setStoreInfo(info);
+  }, []);
+
+  const openAuth = useCallback(() => {
+    if (dataMode === "supabase") setAuthOpen(true);
+  }, []);
+
+  const closeAuth = useCallback(() => setAuthOpen(false), []);
+
+  const authenticate = useCallback(
+    async (email: string, password: string): Promise<SignInResult> => {
+      if (dataMode !== "supabase") {
+        return {
+          ok: false,
+          error: "El acceso con cuenta requiere Supabase conectado.",
+        };
+      }
+      try {
+        const result = await signInUnifiedRemote(email, password);
+        if (result.kind === "staff") {
+          setCustomerSession(null);
+          setStaffSession(result.staff);
+          setAuthOpen(false);
+          setState((prev) => ({ ...prev, role: result.staff.role }));
+          try {
+            const [staff, orders, products, reviews] = await Promise.all([
+              fetchStaff(),
+              fetchOrders(),
+              fetchProducts(),
+              fetchReviews(),
+            ]);
+            setState((prev) => ({
+              ...prev,
+              staff,
+              orders,
+              products,
+              reviews,
+            }));
+          } catch (error) {
+            reportDbError(error);
+          }
+        } else {
+          setAuthOpen(false);
+          await applyCustomerSession(result.customer);
+        }
+        return { ok: true };
+      } catch (error) {
+        try {
+          await ensureClientSession();
+        } catch {
+          // La tienda sigue mostrando el error de conexión si aplica.
+        }
+        return { ok: false, error: messageFrom(error) };
+      }
+    },
+    [applyCustomerSession],
+  );
+
+  const signInCustomer = useCallback(
+    async (email: string, password: string): Promise<CustomerAuthResult> => {
+      if (dataMode !== "supabase") {
+        return {
+          ok: false,
+          error: "Las cuentas de cliente están disponibles con Supabase conectado.",
+        };
+      }
+      try {
+        const session = await signInCustomerRemote(email, password);
+        await applyCustomerSession(session);
+        return { ok: true };
+      } catch (error) {
+        // Si el intento falló, la tienda debe seguir navegable como invitado.
+        try {
+          await ensureClientSession();
+        } catch {
+          // El aviso de conexión ya se muestra desde el store.
+        }
+        return { ok: false, error: messageFrom(error) };
+      }
+    },
+    [applyCustomerSession],
+  );
+
+  const signUpCustomer = useCallback(
+    async (
+      fullName: string,
+      email: string,
+      password: string,
+    ): Promise<CustomerAuthResult> => {
+      if (dataMode !== "supabase") {
+        return {
+          ok: false,
+          error: "Las cuentas de cliente están disponibles con Supabase conectado.",
+        };
+      }
+      try {
+        const result = await signUpCustomerRemote(fullName, email, password);
+        if (result.session) {
+          await applyCustomerSession(result.session);
+          return { ok: true };
+        }
+        // Si Supabase exige confirmar el correo, la tienda sigue disponible con
+        // la sesión anónima mientras el cliente confirma.
+        try {
+          await ensureClientSession();
+        } catch {
+          // El aviso ya se muestra al cargar la app; no bloquea el registro.
+        }
+        return { ok: true, needsConfirmation: true };
+      } catch (error) {
+        try {
+          await ensureClientSession();
+        } catch {
+          // La tienda sigue mostrando el error de conexión si aplica.
+        }
+        return { ok: false, error: messageFrom(error) };
+      }
+    },
+    [applyCustomerSession],
+  );
+
+  const signOutCustomer = useCallback(async () => {
+    if (dataMode !== "supabase") return;
+    try {
+      await signOutStaff();
+      setCustomerSession(null);
+      setStaffSession(null);
+      setState((prev) => ({
+        ...prev,
+        role: "client",
+        activeOrderId: null,
+        orders: [],
+        cart: [],
+      }));
+      await ensureClientSession();
+      const [orders, reviews] = await Promise.all([fetchOrders(), fetchReviews()]);
+      setState((prev) => ({ ...prev, orders, reviews }));
+    } catch (error) {
+      reportDbError(error);
+    }
+  }, []);
+
+  const requestPasswordReset = useCallback(
+    async (email: string): Promise<SignInResult> => {
+      if (dataMode !== "supabase") {
+        return {
+          ok: false,
+          error: "La recuperación por correo requiere Supabase conectado.",
+        };
+      }
+      try {
+        await requestPasswordResetRemote(email);
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: messageFrom(error) };
+      }
+    },
+    [],
+  );
+
+  const updatePassword = useCallback(
+    async (password: string): Promise<SignInResult> => {
+      if (dataMode !== "supabase") {
+        return {
+          ok: false,
+          error: "El cambio de contraseña requiere Supabase conectado.",
+        };
+      }
+      try {
+        await updatePasswordRemote(password);
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: messageFrom(error) };
+      }
+    },
+    [],
+  );
+
+  const setRole = useCallback(
+    (role: Role) => {
+      if (
+        dataMode === "supabase" &&
+        staffSession &&
+        role !== "client" &&
+        !roleCanAccess(role, staffSession.role)
+      ) {
+        return;
+      }
+      setState((prev) => ({ ...prev, role }));
+    },
+    [staffSession],
+  );
 
   const setTheme = useCallback((theme: Theme) => {
     setState((prev) => ({ ...prev, theme }));
@@ -186,8 +859,52 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const placeOrder = useCallback(
-    (customer: CustomerDetails, payment: PaymentMethod): Order | null => {
+    async (
+      customer: CustomerDetails,
+      payment: PaymentMethod,
+      tip = 0,
+    ): Promise<Order | null> => {
       if (!state.cart.length) return null;
+
+      if (dataMode === "supabase") {
+        const dineIn = customer.serviceType === "dine_in";
+        const tableNumber = dineIn ? (customer.tableNumber ?? 7) : undefined;
+        const zone = dineIn ? (customer.tableZone ?? tableZone(tableNumber)) : undefined;
+        const tipAmount = Math.max(0, Math.round(tip));
+        try {
+          const order = await placeOrderRemote({
+            serviceType: customer.serviceType,
+            tableNumber,
+            customerName: customer.name,
+            phone: customer.phone,
+            address: dineIn ? `Mesa ${tableNumber} · ${zone}` : customer.address,
+            addressNotes: dineIn
+              ? "Servicio en mesa · Local físico"
+              : customer.addressNotes,
+            paymentMethod: payment,
+            tip: tipAmount,
+            etaMinutes: dineIn ? 22 : 38,
+            items: state.cart.map((line) => ({
+              productId: line.productId,
+              quantity: line.quantity,
+              notes: line.notes,
+            })),
+          });
+          setState((prev) => ({
+            ...prev,
+            orders: [order, ...prev.orders.filter((item) => item.id !== order.id)],
+            cart: [],
+            customer,
+            activeOrderId: order.id,
+          }));
+          return order;
+        } catch (error) {
+          // El checkout necesita conocer el motivo real para no mostrar una
+          // confirmación falsa ni un aviso genérico.
+          throw error instanceof Error ? error : new Error(messageFrom(error));
+        }
+      }
+
       const items = state.cart
         .map((line) => {
           const product = state.products.find((item) => item.id === line.productId);
@@ -208,6 +925,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const subtotal = items.reduce((sum, line) => sum + line.price * line.quantity, 0);
       const dineIn = customer.serviceType === "dine_in";
       const deliveryFee = dineIn ? 0 : DELIVERY_FEE;
+      const tipAmount = Math.max(0, Math.round(tip));
       const maxCode = state.orders.reduce((max, order) => {
         const numeric = Number(order.code.replace(/\D/g, ""));
         return Number.isFinite(numeric) ? Math.max(max, numeric) : max;
@@ -233,10 +951,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ? "Servicio en mesa · Local físico"
           : customer.addressNotes,
         paymentMethod: payment,
+        paymentNotes: customer.paymentNotes?.trim() ?? "",
         items,
         subtotal,
         deliveryFee,
-        total: subtotal + deliveryFee,
+        total: subtotal + deliveryFee + tipAmount,
+        tip: tipAmount,
         etaMinutes: dineIn ? 22 : 38,
       };
 
@@ -253,7 +973,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const updateOrderStatus = useCallback(
-    (orderId: string, status: OrderStatus, courier?: string) => {
+    async (orderId: string, status: OrderStatus, courier?: string) => {
+      const updatedAt = Date.now();
       setState((prev) => ({
         ...prev,
         orders: prev.orders.map((order) =>
@@ -261,22 +982,67 @@ export function AppProvider({ children }: { children: ReactNode }) {
             ? {
                 ...order,
                 status,
-                updatedAt: Date.now(),
+                updatedAt,
                 courier: courier ?? order.courier,
               }
             : order,
         ),
       }));
+
+      if (dataMode !== "supabase") return;
+      try {
+        await updateOrderStatusRemote(orderId, status, courier);
+      } catch (error) {
+        reportDbError(error);
+        await refreshOrders();
+      }
     },
-    [],
+    [refreshOrders],
   );
 
-  /**
-   * Crea una comanda de mesa desde el rol mesero. Cada ronda se envía como
-   * una comanda independiente para que cocina y mesero sigan el mismo código.
-   */
+  const confirmOrderWhatsApp = useCallback(
+    async (orderId: string) => {
+      const confirmedAt = Date.now();
+      setState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((order) =>
+          order.id === orderId
+            ? {
+                ...order,
+                whatsappConfirmedAt: confirmedAt,
+                updatedAt: confirmedAt,
+              }
+            : order,
+        ),
+      }));
+
+      if (dataMode !== "supabase") return;
+      try {
+        await confirmWhatsappRemote(orderId);
+      } catch (error) {
+        reportDbError(error);
+        await refreshOrders();
+      }
+    },
+    [refreshOrders],
+  );
+
   const placeTableOrder = useCallback(
-    (input: TableOrderInput): Order | null => {
+    async (input: TableOrderInput): Promise<Order | null> => {
+      if (dataMode === "supabase") {
+        try {
+          const order = await placeTableOrderRemote(input);
+          setState((prev) => ({
+            ...prev,
+            orders: [order, ...prev.orders.filter((item) => item.id !== order.id)],
+          }));
+          return order;
+        } catch (error) {
+          reportDbError(error);
+          return null;
+        }
+      }
+
       const items = input.items
         .filter((line) => line.quantity > 0)
         .map((line) => {
@@ -335,12 +1101,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [state.orders, state.products],
   );
 
-  /**
-   * Cobra todas las comandas pendientes de una mesa con el medio elegido.
-   * Devuelve el monto cobrado para poder confirmarlo en la interfaz.
-   */
   const payTable = useCallback(
-    (tableNumber: number, method: PaymentMethod): number => {
+    async (tableNumber: number, method: PaymentMethod): Promise<number> => {
       const pending = state.orders.filter(
         (order) =>
           order.serviceType === "dine_in" &&
@@ -349,8 +1111,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           !order.paidAt,
       );
       if (!pending.length) return 0;
-      const amount = pending.reduce((sum, order) => sum + order.total, 0);
+
       const paidAt = Date.now();
+      const expected = pending.reduce((sum, order) => sum + order.total, 0);
       setState((prev) => ({
         ...prev,
         orders: prev.orders.map((order) =>
@@ -367,13 +1130,59 @@ export function AppProvider({ children }: { children: ReactNode }) {
             : order,
         ),
       }));
-      return amount;
+
+      if (dataMode !== "supabase") return expected;
+
+      try {
+        const amount = await payTableRemote(tableNumber, method);
+        void refreshOrders();
+        return amount || expected;
+      } catch (error) {
+        reportDbError(error);
+        await refreshOrders();
+        return 0;
+      }
     },
-    [state.orders],
+    [state.orders, refreshOrders],
+  );
+
+  const payOrder = useCallback(
+    async (orderId: string, method: PaymentMethod): Promise<number> => {
+      const order = state.orders.find((item) => item.id === orderId);
+      if (!order || order.paidAt) return 0;
+
+      const paidAt = Date.now();
+      setState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((item) =>
+          item.id === orderId
+            ? {
+                ...item,
+                paidAt,
+                paymentMethod: method,
+                updatedAt: paidAt,
+              }
+            : item,
+        ),
+      }));
+
+      if (dataMode !== "supabase") return order.total;
+
+      try {
+        const amount = await payOrderRemote(orderId, method);
+        void refreshOrders();
+        return amount || order.total;
+      } catch (error) {
+        reportDbError(error);
+        await refreshOrders();
+        return 0;
+      }
+    },
+    [state.orders, refreshOrders],
   );
 
   const reopenTable = useCallback(
-    (tableNumber: number): boolean => {
+    async (tableNumber: number): Promise<boolean> => {
       const hasPaid = state.orders.some(
         (order) =>
           order.serviceType === "dine_in" &&
@@ -382,6 +1191,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           order.paidAt,
       );
       if (!hasPaid) return false;
+
       setState((prev) => ({
         ...prev,
         orders: prev.orders.map((order) =>
@@ -392,17 +1202,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
             : order,
         ),
       }));
-      return true;
+
+      if (dataMode !== "supabase") return true;
+
+      try {
+        const ok = await reopenTableRemote(tableNumber);
+        void refreshOrders();
+        return ok;
+      } catch (error) {
+        reportDbError(error);
+        await refreshOrders();
+        return false;
+      }
     },
-    [state.orders],
+    [state.orders, refreshOrders],
   );
 
-  /**
-   * Libera una mesa solo cuando todas sus comandas ya fueron servidas y cobradas.
-   * Evita que un mesero asigne una mesa que todavía está ocupada o con deuda.
-   */
   const releaseTable = useCallback(
-    (tableNumber: number): boolean => {
+    async (tableNumber: number): Promise<boolean> => {
       const tableOrders = state.orders.filter(
         (order) =>
           order.serviceType === "dine_in" &&
@@ -416,6 +1233,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ) {
         return false;
       }
+
       const releasedAt = Date.now();
       setState((prev) => ({
         ...prev,
@@ -427,61 +1245,187 @@ export function AppProvider({ children }: { children: ReactNode }) {
             : order,
         ),
       }));
-      return true;
+
+      if (dataMode !== "supabase") return true;
+
+      try {
+        const ok = await releaseTableRemote(tableNumber);
+        void refreshOrders();
+        return ok;
+      } catch (error) {
+        reportDbError(error);
+        await refreshOrders();
+        return false;
+      }
     },
-    [state.orders],
+    [state.orders, refreshOrders],
   );
 
-  const saveProduct = useCallback((product: Product) => {
-    setState((prev) => {
-      const exists = prev.products.some((item) => item.id === product.id);
-      return {
+  const saveProduct = useCallback(
+    async (product: Product) => {
+      setState((prev) => {
+        const exists = prev.products.some((item) => item.id === product.id);
+        return {
+          ...prev,
+          products: exists
+            ? prev.products.map((item) => (item.id === product.id ? product : item))
+            : [...prev.products, product],
+        };
+      });
+
+      if (dataMode !== "supabase") return;
+      try {
+        await upsertProductRemote(product);
+        await refreshProducts();
+      } catch (error) {
+        reportDbError(error);
+        await refreshProducts();
+      }
+    },
+    [refreshProducts],
+  );
+
+  const deleteProduct = useCallback(
+    async (id: string) => {
+      setState((prev) => ({
         ...prev,
-        products: exists
-          ? prev.products.map((item) => (item.id === product.id ? product : item))
-          : [product, ...prev.products],
-      };
-    });
-  }, []);
+        products: prev.products.filter((product) => product.id !== id),
+        cart: prev.cart.filter((line) => line.productId !== id),
+      }));
 
-  const deleteProduct = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      products: prev.products.filter((product) => product.id !== id),
-      cart: prev.cart.filter((line) => line.productId !== id),
-    }));
-  }, []);
+      if (dataMode !== "supabase") return;
+      try {
+        await deleteProductRemote(id);
+        await refreshProducts();
+      } catch (error) {
+        reportDbError(error);
+        await refreshProducts();
+      }
+    },
+    [refreshProducts],
+  );
 
-  const toggleProductAvailability = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      products: prev.products.map((product) =>
-        product.id === id ? { ...product, available: !product.available } : product,
-      ),
-    }));
-  }, []);
+  const toggleProductAvailability = useCallback(
+    async (id: string) => {
+      const current = state.products.find((product) => product.id === id);
+      if (!current) return;
+      const nextAvailable = !current.available;
 
-  const addStaffMember = useCallback((member: StaffMember) => {
-    setState((prev) => ({ ...prev, staff: [member, ...prev.staff] }));
-  }, []);
+      setState((prev) => ({
+        ...prev,
+        products: prev.products.map((product) =>
+          product.id === id
+            ? { ...product, available: nextAvailable }
+            : product,
+        ),
+      }));
 
-  const toggleStaffStatus = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      staff: prev.staff.map((member) => {
-        if (member.id !== id) return member;
-        const next =
-          member.status === "active"
-            ? "break"
-            : member.status === "break"
-              ? "off"
-              : "active";
-        return { ...member, status: next };
-      }),
-    }));
-  }, []);
+      if (dataMode !== "supabase") return;
+      try {
+        await setProductAvailabilityRemote(id, nextAvailable);
+      } catch (error) {
+        reportDbError(error);
+        await refreshProducts();
+      }
+    },
+    [state.products, refreshProducts],
+  );
+
+  const addStaffMember = useCallback(
+    async (member: StaffMember) => {
+      if (dataMode === "supabase") {
+        try {
+          await insertStaffRemote(member);
+          await refreshStaff();
+          return;
+        } catch (error) {
+          reportDbError(error);
+          return;
+        }
+      }
+      setState((prev) => ({ ...prev, staff: [member, ...prev.staff] }));
+    },
+    [refreshStaff],
+  );
+
+  const toggleStaffStatus = useCallback(
+    async (id: string) => {
+      const current = state.staff.find((member) => member.id === id);
+      if (!current) return;
+      const nextStatus: StaffMember["status"] =
+        current.status === "active"
+          ? "break"
+          : current.status === "break"
+            ? "off"
+            : "active";
+
+      setState((prev) => ({
+        ...prev,
+        staff: prev.staff.map((member) =>
+          member.id === id ? { ...member, status: nextStatus } : member,
+        ),
+      }));
+
+      if (dataMode !== "supabase") return;
+      try {
+        await setStaffStatusRemote(id, nextStatus);
+      } catch (error) {
+        reportDbError(error);
+        await refreshStaff();
+      }
+    },
+    [state.staff, refreshStaff],
+  );
+
+  const addReview = useCallback(
+    async (review: Omit<Review, "id" | "createdAt">) => {
+      if (dataMode === "supabase") {
+        try {
+          await insertReviewRemote({
+            name: review.name,
+            rating: review.rating,
+            comment: review.comment,
+            orderId: review.orderId,
+          });
+          await refreshReviews();
+          return;
+        } catch (error) {
+          reportDbError(error);
+          return;
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        reviews: [
+          {
+            ...review,
+            id: `review-${Date.now()}`,
+            createdAt: Date.now(),
+          },
+          ...prev.reviews,
+        ].slice(0, 12),
+      }));
+    },
+    [refreshReviews],
+  );
 
   const resetDemo = useCallback(() => {
+    if (dataMode === "supabase") {
+      setState((prev) => ({
+        ...prev,
+        cart: [],
+        activeOrderId: null,
+        customer: {
+          name: "",
+          phone: "",
+          serviceType: "delivery",
+          address: "",
+          addressNotes: "",
+        },
+      }));
+      return;
+    }
     setState((prev) => ({ ...createInitialState(), role: prev.role }));
   }, []);
 
@@ -498,6 +1442,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AppContextValue>(
     () => ({
       state,
+      ready,
+      storeInfo,
+      updateStoreInfo,
+      staffSession,
+      customerSession,
+      authBusy,
+      authOpen,
+      openAuth,
+      closeAuth,
+      authenticate,
+      signIn,
+      signOut,
+      signInCustomer,
+      signUpCustomer,
+      signOutCustomer,
+      requestPasswordReset,
+      updatePassword,
       productById,
       activeOrder,
       cartItems: cartCount(state.cart),
@@ -513,6 +1474,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       placeTableOrder,
       releaseTable,
       payTable,
+      payOrder,
+      confirmOrderWhatsApp,
       reopenTable,
       updateOrderStatus,
       saveProduct,
@@ -520,10 +1483,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toggleProductAvailability,
       addStaffMember,
       toggleStaffStatus,
+      addReview,
       resetDemo,
+      refreshData,
     }),
     [
       state,
+      ready,
+      storeInfo,
+      updateStoreInfo,
+      staffSession,
+      customerSession,
+      authBusy,
+      authOpen,
+      openAuth,
+      closeAuth,
+      authenticate,
+      signIn,
+      signOut,
+      signInCustomer,
+      signUpCustomer,
+      signOutCustomer,
+      requestPasswordReset,
+      updatePassword,
       productById,
       activeOrder,
       setRole,
@@ -538,6 +1520,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       placeTableOrder,
       releaseTable,
       payTable,
+      payOrder,
+      confirmOrderWhatsApp,
       reopenTable,
       updateOrderStatus,
       saveProduct,
@@ -545,7 +1529,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toggleProductAvailability,
       addStaffMember,
       toggleStaffStatus,
+      addReview,
       resetDemo,
+      refreshData,
     ],
   );
 

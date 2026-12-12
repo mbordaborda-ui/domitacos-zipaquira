@@ -19,10 +19,12 @@ import {
   Crown,
   HandPlatter,
   Info,
+  LogOut,
   Moon,
   RotateCcw,
   ShoppingBag,
   Sun,
+  UserRound,
   X,
   XCircle,
 } from "lucide-react";
@@ -35,6 +37,59 @@ import {
   statusTone,
 } from "../lib";
 import type { OrderStatus, Role, ServiceType } from "../types";
+import { dataMode } from "../db/client";
+import { roleCanAccess } from "../db/api";
+
+interface ModalBackEntry {
+  id: symbol;
+  state: unknown;
+  url: string;
+  onBack: () => void;
+}
+
+const modalBackStack: ModalBackEntry[] = [];
+let modalBackInProgress = false;
+
+function handleModalPopState(event: PopStateEvent): void {
+  const top = modalBackStack.at(-1);
+  if (!top) return;
+
+  // A modal gets first chance at Back. Restore the current app entry before
+  // closing it so Back doesn't also navigate the page underneath.
+  modalBackInProgress = true;
+  window.setTimeout(() => {
+    modalBackInProgress = false;
+  }, 0);
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  window.history.pushState(top.state, "", top.url);
+  top.onBack();
+}
+
+export function isModalBackInProgress(): boolean {
+  return modalBackInProgress;
+}
+
+function registerModalBack(onBack: () => void): () => void {
+  const entry: ModalBackEntry = {
+    id: Symbol("domitacos-modal"),
+    state: window.history.state,
+    url: window.location.href,
+    onBack,
+  };
+  modalBackStack.push(entry);
+  if (modalBackStack.length === 1) {
+    window.addEventListener("popstate", handleModalPopState, true);
+  }
+
+  return () => {
+    const index = modalBackStack.findIndex((item) => item.id === entry.id);
+    if (index >= 0) modalBackStack.splice(index, 1);
+    if (modalBackStack.length === 0) {
+      window.removeEventListener("popstate", handleModalPopState, true);
+    }
+  };
+}
 
 export function TacoMark({ size = 26 }: { size?: number }) {
   return (
@@ -165,6 +220,25 @@ export function useToast() {
   return context;
 }
 
+/**
+ * Escucha los errores de la capa de datos y los muestra como toast.
+ * Debe vivir dentro de ToastProvider.
+ */
+export function DbErrorListener() {
+  const { notify } = useToast();
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const message = (event as CustomEvent<string>).detail;
+      notify(message || "No se pudo conectar con la base de datos.", "error");
+    };
+    window.addEventListener("domitacos:db-error", handler);
+    return () => window.removeEventListener("domitacos:db-error", handler);
+  }, [notify]);
+
+  return null;
+}
+
 export function RoleSwitcher({
   tone = "light",
   align = "right",
@@ -172,7 +246,16 @@ export function RoleSwitcher({
   tone?: "light" | "dark";
   align?: "left" | "right";
 }) {
-  const { state, setRole, setTheme, resetDemo } = useApp();
+  const {
+    state,
+    setRole,
+    setTheme,
+    resetDemo,
+    staffSession,
+    customerSession,
+    openAuth,
+    signOut,
+  } = useApp();
   const { notify } = useToast();
   const [open, setOpen] = useState(false);
 
@@ -189,6 +272,28 @@ export function RoleSwitcher({
     setRole(role);
     setOpen(false);
   };
+
+  // Producción: el público nunca ve la lista de roles ni un acceso separado
+  // para el equipo. Todos usan la misma pantalla "Mi cuenta".
+  if (dataMode === "supabase" && !staffSession) {
+    const firstName = customerSession?.fullName.trim().split(/\s+/)[0];
+    return (
+      <button
+        type="button"
+        className={`account-trigger account-trigger--${tone}`}
+        onClick={openAuth}
+        aria-haspopup="dialog"
+      >
+        <UserRound size={16} aria-hidden="true" />
+        <span>{firstName ?? "Mi cuenta"}</span>
+      </button>
+    );
+  }
+
+  const visibleRoles =
+    dataMode === "supabase" && staffSession
+      ? roles.filter((role) => roleCanAccess(role, staffSession.role))
+      : roles;
 
   return (
     <div className={`role-switch role-switch--${tone}`} data-role={state.role}>
@@ -218,8 +323,14 @@ export function RoleSwitcher({
             />
             <div className="role-menu" role="menu">
               <div className="role-menu__head">
-                <span className="role-menu__eyebrow">Experiencia demo</span>
-                <p>Cambia de rol y elige el tema de la interfaz. Todo se guarda en este navegador.</p>
+                <span className="role-menu__eyebrow">
+                  {dataMode === "supabase" ? "Sesión del equipo" : "Experiencia demo"}
+                </span>
+                <p>
+                  {dataMode === "supabase" && staffSession
+                    ? `Sesión activa: ${staffSession.email}. Solo se muestran las vistas habilitadas para tu cuenta.`
+                    : "Cambia de rol y elige el tema de la interfaz. Todo se guarda en este navegador."}
+                </p>
               </div>
               <div className="role-menu__theme">
                 <span>
@@ -246,7 +357,7 @@ export function RoleSwitcher({
                 </div>
               </div>
               <div className="role-menu__options">
-                {roles.map((role) => (
+                {visibleRoles.map((role) => (
                   <button
                     key={role}
                     type="button"
@@ -269,25 +380,66 @@ export function RoleSwitcher({
                 ))}
               </div>
               <div className="role-menu__foot">
-                <button
-                  type="button"
-                  className="role-menu__reset"
-                  onClick={() => {
-                    resetDemo();
-                    setOpen(false);
-                    notify("Datos de la demo restablecidos", "info");
-                  }}
-                >
-                  <RotateCcw size={13} />
-                  Reiniciar datos demo
-                </button>
-                <span>v2.1</span>
+                {dataMode === "supabase" ? (
+                  <button
+                    type="button"
+                    className="role-menu__reset"
+                    onClick={() => {
+                      void signOut();
+                      setOpen(false);
+                      notify("Sesión cerrada", "info");
+                    }}
+                  >
+                    <LogOut size={13} />
+                    Cerrar sesión
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="role-menu__reset"
+                    onClick={() => {
+                      resetDemo();
+                      setOpen(false);
+                      notify("Datos de la demo restablecidos", "info");
+                    }}
+                  >
+                    <RotateCcw size={13} />
+                    Reiniciar datos demo
+                  </button>
+                )}
+                <span>v2.2</span>
               </div>
             </div>
           </>,
           document.body,
         )}
     </div>
+  );
+}
+
+/**
+ * Control visible de tema. Reutiliza el mismo estado y la misma función
+ * `setTheme` del contexto: no crea un sistema de temas paralelo.
+ */
+export function ThemeToggle({ className = "" }: { className?: string }) {
+  const { state, setTheme } = useApp();
+  const isDark = state.theme === "dark";
+  const nextTheme = isDark ? "light" : "dark";
+
+  return (
+    <button
+      type="button"
+      className={`theme-toggle ${isDark ? "is-dark" : ""} ${className}`.trim()}
+      onClick={() => setTheme(nextTheme)}
+      aria-label={`Cambiar a tema ${nextTheme === "dark" ? "oscuro" : "claro"}`}
+      aria-pressed={isDark}
+      title={`Cambiar a tema ${nextTheme === "dark" ? "oscuro" : "claro"}`}
+    >
+      {isDark ? <Moon size={18} aria-hidden="true" /> : <Sun size={18} aria-hidden="true" />}
+      <span className="theme-toggle__label">
+        {isDark ? "Modo claro" : "Modo oscuro"}
+      </span>
+    </button>
   );
 }
 
@@ -351,20 +503,27 @@ export function Modal({
   label: string;
 }) {
   const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
-    const previous = document.body.style.overflow;
+    const previousBodyOverflow = document.body.style.overflow;
+    const previousRootOverflow = document.documentElement.style.overflow;
     document.body.style.overflow = "hidden";
+    document.documentElement.style.overflow = "hidden";
+    const unregisterModalBack = registerModalBack(() => onCloseRef.current());
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", handleKey);
     return () => {
-      document.body.style.overflow = previous;
+      unregisterModalBack();
+      document.body.style.overflow = previousBodyOverflow;
+      document.documentElement.style.overflow = previousRootOverflow;
       window.removeEventListener("keydown", handleKey);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
