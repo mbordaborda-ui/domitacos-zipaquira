@@ -46,7 +46,14 @@ export type OrderStatus =
   | "on_the_way"
   | "delivered";
 
-export type PaymentMethod = "cash" | "card";
+export type PaymentMethod =
+  | "cash"
+  | "nequi"
+  | "daviplata"
+  | "bancolombia"
+  | "llaves"
+  /** Método legado de pedidos antiguos. */
+  | "card";
 
 export interface Order {
   id: string;
@@ -62,10 +69,14 @@ export interface Order {
   address: string;
   addressNotes: string;
   paymentMethod: PaymentMethod;
+  /** Notas del cliente para el pago o la entrega. */
+  paymentNotes?: string;
   items: OrderItem[];
   subtotal: number;
   deliveryFee: number;
   total: number;
+  /** Propina opcional sumada al total. */
+  tip?: number;
   etaMinutes: number;
   courier?: string;
   /** Mesero que tomó y sirve la comanda (solo servicio en mesa). */
@@ -74,6 +85,8 @@ export interface Order {
   tableReleasedAt?: number;
   /** Momento en que se cobró esta comanda. */
   paidAt?: number;
+  /** Momento en que el cliente o el equipo validó el pedido por WhatsApp. */
+  whatsappConfirmedAt?: number;
 }
 
 export interface TableOrderLineInput {
@@ -91,6 +104,16 @@ export interface TableOrderInput {
   items: TableOrderLineInput[];
 }
 
+export interface Review {
+  id: string;
+  name: string;
+  rating: number;
+  comment: string;
+  createdAt: number;
+  verified?: boolean;
+  orderId?: string;
+}
+
 export interface CustomerDetails {
   name: string;
   phone: string;
@@ -99,6 +122,7 @@ export interface CustomerDetails {
   tableZone?: TableZone;
   address: string;
   addressNotes: string;
+  paymentNotes?: string;
 }
 
 export type StaffRole = "Administradora" | "Taquero" | "Domiciliario" | "Cocina" | "Mesero";
@@ -106,6 +130,7 @@ export type StaffStatus = "active" | "break" | "off";
 
 export interface StaffMember {
   id: string;
+  profileId?: string;
   name: string;
   role: StaffRole;
   phone: string;
@@ -113,6 +138,14 @@ export interface StaffMember {
   status: StaffStatus;
   deliveries: number;
   rating?: number;
+}
+
+export interface StoreInfo {
+  name: string;
+  address: string;
+  city: string;
+  phone: string;
+  hours: string;
 }
 
 export interface AppState {
@@ -124,6 +157,7 @@ export interface AppState {
   role: Role;
   theme: Theme;
   staff: StaffMember[];
+  reviews: Review[];
 }
 
 export type AdminView = "overview" | "orders" | "tables" | "products" | "team" | "reports";

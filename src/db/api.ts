@@ -1,0 +1,689 @@
+import { requireSupabase } from "./client";
+import {
+  orderFromRows,
+  productFromRow,
+  reviewFromRow,
+  staffFromRow,
+  type OrderItemPayload,
+  type OrderItemRow,
+  type OrderRow,
+  type PlaceOrderPayload,
+  type ProductRow,
+  type ProfileRow,
+  type ReviewRow,
+  type StaffRow,
+} from "./rows";
+import type {
+  Order,
+  OrderStatus,
+  PaymentMethod,
+  Product,
+  Review,
+  Role,
+  ServiceType,
+  StaffMember,
+  StaffStatus,
+  TableOrderInput,
+  TableZone,
+} from "../types";
+
+export interface StaffSession {
+  id: string;
+  email: string;
+  role: Role;
+  fullName: string;
+}
+
+export const STAFF_ROLES: Role[] = [
+  "admin",
+  "kitchen",
+  "mesero",
+  "delivery",
+  "superadmin",
+];
+
+export function isStaffRole(role: string): role is Role {
+  return STAFF_ROLES.includes(role as Role);
+}
+
+/**
+ * Qué vistas puede abrir cada rol. La administradora puede supervisar cocina,
+ * mesas y domicilios; solo un superadmin entra a la vista de superadmin.
+ */
+export function roleCanAccess(view: Role, sessionRole: Role): boolean {
+  if (view === "client" || view === sessionRole) return true;
+  if (sessionRole === "superadmin") return true;
+  if (sessionRole === "admin") return view !== "superadmin";
+  return false;
+}
+
+function fail(error: unknown): never {
+  if (error instanceof Error) throw error;
+  if (error && typeof error === "object" && "message" in error) {
+    throw new Error(String((error as { message: unknown }).message));
+  }
+  throw new Error("No se pudo completar la operación con la base de datos.");
+}
+
+interface OrderWithItems extends OrderRow {
+  order_items: OrderItemRow[];
+}
+
+const ORDER_LIMIT = 2000;
+
+let tablesCache: { at: number; zones: Map<number, TableZone> } | null = null;
+
+export async function fetchTables(force = false): Promise<Map<number, TableZone>> {
+  if (!force && tablesCache && Date.now() - tablesCache.at < 5 * 60_000) {
+    return tablesCache.zones;
+  }
+
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from("restaurant_tables")
+    .select("number, zone");
+  if (error) fail(error);
+  const zones = new Map<number, TableZone>();
+  for (const row of (data ?? []) as Array<{ number: number; zone: string }>) {
+    if (row.zone === "Salón" || row.zone === "Terraza" || row.zone === "Barra") {
+      zones.set(row.number, row.zone);
+    }
+  }
+  tablesCache = { at: Date.now(), zones };
+  return zones;
+}
+
+export async function fetchBusinessSettings(): Promise<{
+  name: string;
+  address: string;
+  phone: string;
+  hours: string;
+} | null> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from("business_settings")
+    .select("name,address,phone,hours")
+    .eq("id", 1)
+    .maybeSingle();
+  if (error) fail(error);
+  return data as {
+    name: string;
+    address: string;
+    phone: string;
+    hours: string;
+  } | null;
+}
+
+export async function updateBusinessSettingsRemote(input: {
+  name: string;
+  address: string;
+  phone: string;
+  hours: string;
+}): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from("business_settings")
+    .update(input)
+    .eq("id", 1);
+  if (error) fail(error);
+}
+
+export async function fetchProducts(): Promise<Product[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from("products")
+    .select("*")
+    .order("sort_order", { ascending: true })
+    .order("name", { ascending: true });
+  if (error) fail(error);
+  return ((data ?? []) as ProductRow[]).map(productFromRow);
+}
+
+export async function fetchOrders(): Promise<Order[]> {
+  const supabase = requireSupabase();
+  const zones = await fetchTables();
+  const { data, error } = await supabase
+    .from("orders")
+    .select("*, order_items(*)")
+    .order("created_at", { ascending: false })
+    .limit(ORDER_LIMIT);
+  if (error) fail(error);
+  return ((data ?? []) as OrderWithItems[]).map((row) =>
+    orderFromRows(row, row.order_items ?? [], zones),
+  );
+}
+
+export async function fetchStaff(): Promise<StaffMember[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from("staff")
+    .select("*")
+    .order("created_at", { ascending: true });
+  if (error) fail(error);
+  return ((data ?? []) as StaffRow[]).map(staffFromRow);
+}
+
+/**
+ * Clientes con perfil registrado. Solo el personal autenticado puede leer
+ * `profiles` (RLS), por eso se usa en el panel de superadministración y no en
+ * la tienda pública.
+ */
+export async function fetchRegisteredClientsCount(): Promise<number> {
+  const supabase = requireSupabase();
+  const { count, error } = await supabase
+    .from("profiles")
+    .select("id", { count: "exact", head: true })
+    .eq("role", "client");
+  if (error) fail(error);
+  return count ?? 0;
+}
+
+export async function fetchReviews(): Promise<Review[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from("reviews")
+    .select("*")
+    .order("created_at", { ascending: false })
+    .limit(12);
+  if (error) fail(error);
+  return ((data ?? []) as ReviewRow[]).map(reviewFromRow);
+}
+
+// ── Sesión ──────────────────────────────────────────────────────────────────
+
+export async function ensureClientSession(): Promise<void> {
+  const supabase = requireSupabase();
+  const { data } = await supabase.auth.getSession();
+  if (data.session) return;
+  const { error } = await supabase.auth.signInAnonymously();
+  if (error) {
+    if (/anonymous/i.test(error.message)) {
+      throw new Error(
+        "El acceso anónimo de clientes está desactivado en Supabase " +
+          "(Authentication → Sign In / Providers → Anonymous sign-ins).",
+      );
+    }
+    fail(error);
+  }
+}
+
+export async function getStaffSession(): Promise<StaffSession | null> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.auth.getSession();
+  if (error) fail(error);
+  const user = data.session?.user;
+  if (!user || user.is_anonymous) return null;
+
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("id, full_name, role")
+    .eq("id", user.id)
+    .maybeSingle();
+  if (profileError) fail(profileError);
+
+  const row = profile as ProfileRow | null;
+  if (!row || !isStaffRole(row.role)) return null;
+
+  return {
+    id: user.id,
+    email: user.email ?? "",
+    role: row.role,
+    fullName: row.full_name ?? user.email ?? "Equipo DomiTacos",
+  };
+}
+
+const AUTH_ERRORS: Record<string, string> = {
+  "Invalid login credentials": "Correo o contraseña incorrectos.",
+  "Email not confirmed": "Confirma tu correo antes de ingresar.",
+  "User already registered": "Ese correo ya tiene una cuenta. Inicia sesión.",
+  "Password should be at least 6 characters":
+    "La contraseña debe tener al menos 6 caracteres.",
+  "For security purposes, you can only request this after 60 seconds":
+    "Espera un minuto antes de volver a intentarlo.",
+  "Email rate limit exceeded":
+    "Se enviaron demasiados correos. Espera unos minutos e inténtalo de nuevo.",
+  "Unable to validate email address: invalid format":
+    "El correo no tiene un formato válido.",
+};
+
+function authMessage(message: string): string {
+  if (
+    /rate limit|too many|over_email_send_rate_limit|email rate limit/i.test(
+      message,
+    )
+  ) {
+    return "Se alcanzó el límite de envío de correos. Espera unos minutos y vuelve a intentarlo. Si el problema continúa, contacta a soporte.";
+  }
+  const exact = AUTH_ERRORS[message];
+  if (exact) return exact;
+  const lower = message.toLowerCase();
+  const key = Object.keys(AUTH_ERRORS).find((item) =>
+    lower.includes(item.toLowerCase()),
+  );
+  return key ? AUTH_ERRORS[key] : message;
+}
+
+export interface CustomerSession {
+  id: string;
+  email: string;
+  fullName: string;
+}
+
+/** Sesión real de un cliente (no anónima, no personal). */
+export async function getCustomerSession(): Promise<CustomerSession | null> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.auth.getSession();
+  if (error) fail(error);
+  const user = data.session?.user;
+  if (!user || user.is_anonymous) return null;
+
+  const { data: profile, error: profileError } = await supabase
+    .from("profiles")
+    .select("full_name, role")
+    .eq("id", user.id)
+    .maybeSingle();
+  if (profileError) fail(profileError);
+
+  const row = profile as { full_name: string | null; role: Role } | null;
+  if (!row || row.role !== "client") return null;
+
+  return {
+    id: user.id,
+    email: user.email ?? "",
+    fullName: row.full_name || user.email || "Cliente DomiTacos",
+  };
+}
+
+export interface CustomerSignUpResult {
+  session: CustomerSession | null;
+  needsConfirmation: boolean;
+}
+
+export async function signUpCustomerRemote(
+  fullName: string,
+  email: string,
+  password: string,
+): Promise<CustomerSignUpResult> {
+  const supabase = requireSupabase();
+
+  // Si veníamos de una sesión anónima, la cerramos para no mezclar identidades.
+  const { data: current } = await supabase.auth.getSession();
+  if (current.session?.user.is_anonymous) {
+    await supabase.auth.signOut();
+  }
+
+  const { data, error } = await supabase.auth.signUp({
+    email: email.trim(),
+    password,
+    options: {
+      data: {
+        full_name: fullName.trim(),
+        account_type: "client",
+      },
+    },
+  });
+  if (error) throw new Error(authMessage(error.message));
+
+  if (!data.session) {
+    return { session: null, needsConfirmation: true };
+  }
+
+  const session = await getCustomerSession();
+  if (!session) {
+    throw new Error(
+      "La cuenta se creó, pero el perfil de cliente aún no está disponible. Intenta iniciar sesión.",
+    );
+  }
+  return { session, needsConfirmation: false };
+}
+
+export type UnifiedSignInResult =
+  | { kind: "staff"; staff: StaffSession }
+  | { kind: "customer"; customer: CustomerSession };
+
+/**
+ * Un solo formulario para clientes y equipo. El perfil de la cuenta decide a
+ * qué panel entrar; el usuario nunca ve una lista de roles.
+ */
+export async function signInUnifiedRemote(
+  email: string,
+  password: string,
+): Promise<UnifiedSignInResult> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error) throw new Error(authMessage(error.message));
+  if (!data.user) throw new Error("No pudimos iniciar la sesión.");
+
+  const staff = await getStaffSession();
+  if (staff) return { kind: "staff", staff };
+
+  const customer = await getCustomerSession();
+  if (customer) return { kind: "customer", customer };
+
+  await supabase.auth.signOut();
+  throw new Error(
+    "Esta cuenta no tiene acceso. Contacta al responsable de tu área.",
+  );
+}
+
+export async function signInCustomerRemote(
+  email: string,
+  password: string,
+): Promise<CustomerSession> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error) throw new Error(authMessage(error.message));
+
+  const user = data.user;
+  if (user?.is_anonymous) {
+    throw new Error("No pudimos iniciar la sesión de cliente.");
+  }
+
+  const session = await getCustomerSession();
+  if (!session) {
+    await supabase.auth.signOut();
+    throw new Error(
+      "Esta cuenta no es de cliente. Usa el acceso del equipo si eres parte del personal.",
+    );
+  }
+  return session;
+}
+
+export async function signInStaff(
+  email: string,
+  password: string,
+): Promise<StaffSession> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error) {
+    throw new Error(authMessage(error.message));
+  }
+
+  const session = await getStaffSession();
+  if (!session) {
+    await supabase.auth.signOut();
+    throw new Error(
+      "Esta cuenta no tiene acceso al panel. Contacta al responsable de tu área.",
+    );
+  }
+  return session;
+}
+
+export async function signOutStaff(): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.auth.signOut();
+  if (error) fail(error);
+}
+
+/**
+ * Solicita el correo de recuperación de Supabase Auth.
+ *
+ * EmailJS no puede restablecer contraseñas de forma segura: el enlace debe
+ * generarlo el servidor de autenticación. Supabase envía ese correo usando el
+ * SMTP configurado en el proyecto.
+ */
+export async function requestPasswordResetRemote(email: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+    redirectTo: `${window.location.origin}/`,
+  });
+  if (error) throw new Error(authMessage(error.message));
+}
+
+export async function updatePasswordRemote(password: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.auth.updateUser({ password });
+  if (error) throw new Error(authMessage(error.message));
+}
+
+// ── Pedidos ─────────────────────────────────────────────────────────────────
+
+export interface PlaceOrderInput {
+  serviceType: ServiceType;
+  tableNumber?: number;
+  customerName: string;
+  phone: string;
+  address: string;
+  addressNotes: string;
+  paymentMethod: PaymentMethod;
+  tip: number;
+  etaMinutes: number;
+  items: Array<{ productId: string; quantity: number; notes?: string }>;
+  waiter?: string;
+}
+
+export async function placeOrderRemote(input: PlaceOrderInput): Promise<Order> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc("place_order", {
+    p_service_type: input.serviceType,
+    p_table_number: input.tableNumber ?? null,
+    p_customer_name: input.customerName,
+    p_phone: input.phone,
+    p_address: input.address,
+    p_address_notes: input.addressNotes,
+    p_payment_method: input.paymentMethod,
+    p_tip: Math.max(0, Math.round(input.tip)),
+    p_eta_minutes: input.etaMinutes,
+    p_items: input.items.map((line) => ({
+      product_id: line.productId,
+      quantity: line.quantity,
+      notes: line.notes ?? "",
+    })),
+    p_waiter: input.waiter ?? null,
+  });
+  if (error) fail(error);
+
+  const payload = data as PlaceOrderPayload | null;
+  if (!payload?.order) {
+    throw new Error("La base de datos no devolvió el pedido creado.");
+  }
+  // Si falla la lectura de mesas, no perdemos el pedido ya creado: la zona
+  // se resuelve con el mapa local de respaldo.
+  const zones = await fetchTables().catch(() => new Map<number, TableZone>());
+  return orderFromRows(
+    payload.order,
+    (payload.items ?? []) as OrderItemPayload[],
+    zones,
+  );
+}
+
+export async function placeTableOrderRemote(
+  input: TableOrderInput,
+): Promise<Order> {
+  return placeOrderRemote({
+    serviceType: "dine_in",
+    tableNumber: input.tableNumber,
+    customerName: input.customerName,
+    phone: input.phone ?? "",
+    address: "",
+    addressNotes: "",
+    paymentMethod: input.paymentMethod,
+    tip: 0,
+    etaMinutes: 22,
+    items: input.items,
+    waiter: input.waiter,
+  });
+}
+
+export async function updateOrderStatusRemote(
+  orderId: string,
+  status: OrderStatus,
+  courier?: string,
+): Promise<void> {
+  const supabase = requireSupabase();
+  const patch: Record<string, unknown> = { status };
+  if (courier !== undefined) patch.courier = courier;
+  const { error } = await supabase
+    .from("orders")
+    .update(patch)
+    .eq("id", orderId);
+  if (error) fail(error);
+}
+
+export async function confirmWhatsappRemote(orderId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc("confirm_order_whatsapp", {
+    p_order_id: orderId,
+  });
+  if (error) fail(error);
+}
+
+export async function payTableRemote(
+  tableNumber: number,
+  method: PaymentMethod,
+): Promise<number> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc("pay_table", {
+    p_table_number: tableNumber,
+    p_method: method,
+  });
+  if (error) fail(error);
+  return Number(data ?? 0);
+}
+
+export async function payOrderRemote(
+  orderId: string,
+  method: PaymentMethod,
+): Promise<number> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc("pay_order", {
+    p_order_id: orderId,
+    p_method: method,
+  });
+  if (error) fail(error);
+  return Number(data ?? 0);
+}
+
+export async function releaseTableRemote(tableNumber: number): Promise<boolean> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc("release_table", {
+    p_table_number: tableNumber,
+  });
+  if (error) fail(error);
+  return Boolean(data);
+}
+
+export async function reopenTableRemote(tableNumber: number): Promise<boolean> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc("reopen_table", {
+    p_table_number: tableNumber,
+  });
+  if (error) fail(error);
+  return Boolean(data);
+}
+
+// ── Menú ────────────────────────────────────────────────────────────────────
+
+export async function upsertProductRemote(product: Product): Promise<void> {
+  const supabase = requireSupabase();
+  const { data: current, error: readError } = await supabase
+    .from("products")
+    .select("sort_order")
+    .eq("id", product.id)
+    .maybeSingle();
+  if (readError) fail(readError);
+
+  let sortOrder = (current as { sort_order: number } | null)?.sort_order;
+  if (sortOrder === undefined) {
+    const { data: last, error: lastError } = await supabase
+      .from("products")
+      .select("sort_order")
+      .order("sort_order", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (lastError) fail(lastError);
+    sortOrder = ((last as { sort_order: number } | null)?.sort_order ?? 0) + 1;
+  }
+
+  const { error } = await supabase.from("products").upsert(
+    {
+      id: product.id,
+      name: product.name,
+      description: product.description,
+      price: Math.max(0, Math.round(product.price)),
+      category: product.category,
+      image: product.image,
+      badge: product.badge ?? null,
+      spicy: product.spicy,
+      available: product.available,
+      popular: product.popular,
+      prep_time: product.prepTime,
+      sort_order: sortOrder,
+    },
+    { onConflict: "id" },
+  );
+  if (error) fail(error);
+}
+
+export async function deleteProductRemote(productId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from("products").delete().eq("id", productId);
+  if (error) fail(error);
+}
+
+export async function setProductAvailabilityRemote(
+  productId: string,
+  available: boolean,
+): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from("products")
+    .update({ available })
+    .eq("id", productId);
+  if (error) fail(error);
+}
+
+// ── Personal ────────────────────────────────────────────────────────────────
+
+export async function insertStaffRemote(member: StaffMember): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from("staff").insert({
+    name: member.name,
+    role: member.role,
+    phone: member.phone,
+    shift: member.shift,
+    status: member.status,
+    deliveries: member.deliveries,
+    rating: member.rating ?? null,
+  });
+  if (error) fail(error);
+}
+
+export async function setStaffStatusRemote(
+  staffId: string,
+  status: StaffStatus,
+): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from("staff")
+    .update({ status })
+    .eq("id", staffId);
+  if (error) fail(error);
+}
+
+// ── Reseñas ─────────────────────────────────────────────────────────────────
+
+export async function insertReviewRemote(review: {
+  name: string;
+  rating: number;
+  comment: string;
+  orderId?: string;
+}): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from("reviews").insert({
+    name: review.name,
+    rating: Math.min(5, Math.max(1, Math.round(review.rating))),
+    comment: review.comment,
+    order_id: review.orderId ?? null,
+  });
+  if (error) fail(error);
+}

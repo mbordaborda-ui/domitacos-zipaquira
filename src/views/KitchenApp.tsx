@@ -5,21 +5,17 @@ import {
   Check,
   ChefHat,
   Clock3,
-  Flame,
   HandPlatter,
   MessageCircle,
-  Pause,
   Play,
   Printer,
-  Timer,
   UtensilsCrossed,
   Volume2,
-  Wifi,
 } from "lucide-react";
 import { useApp } from "../store";
 import { Avatar, Brand, RoleSwitcher, useToast } from "../components/UI";
 import type { Order } from "../types";
-import { formatClock, minutesAgo, money, orderItemsCount } from "../lib";
+import { formatClock, money, orderItemsCount } from "../lib";
 
 type KitchenColumn = "pending" | "ready";
 
@@ -33,20 +29,33 @@ const columns: Array<{
   { id: "ready", title: "Listos", helper: "Para servir o recoger", color: "green" },
 ];
 
-const groupedLabel = (order: Order) =>
-  order.status === "ready"
-    ? order.serviceType === "dine_in"
-      ? "listo · servir"
-      : "listo · recoger"
-    : "por preparar";
-
 export default function KitchenApp() {
-  const { state, updateOrderStatus } = useApp();
+  const { state, storeInfo, staffSession, updateOrderStatus } = useApp();
   const { notify } = useToast();
   const [now, setNow] = useState(Date.now());
   const [mobileColumn, setMobileColumn] = useState<KitchenColumn>("pending");
   const [soundOn, setSoundOn] = useState(true);
-  const [paused, setPaused] = useState(false);
+
+  const chef = useMemo(() => {
+    if (!staffSession) {
+      return state.staff.find(
+        (member) => member.role === "Taquero" || member.role === "Cocina",
+      );
+    }
+    return (
+      state.staff.find((member) => member.profileId === staffSession.id) ??
+      state.staff.find(
+        (member) =>
+          (member.role === "Taquero" || member.role === "Cocina") &&
+          member.name.trim().toLowerCase() ===
+            staffSession.fullName.trim().toLowerCase(),
+      ) ??
+      state.staff.find(
+        (member) => member.role === "Taquero" || member.role === "Cocina",
+      )
+    );
+  }, [staffSession, state.staff]);
+  const chefName = chef?.name ?? staffSession?.fullName ?? "Cocina DomiTacos";
 
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -65,19 +74,9 @@ export default function KitchenApp() {
     ready: kitchenOrders.filter((order) => order.status === "ready"),
   };
 
-  const dineInOrders = kitchenOrders
-    .filter((order) => order.serviceType === "dine_in")
-    .sort((a, b) => (a.tableNumber ?? 0) - (b.tableNumber ?? 0));
-
-  const pendingItems = grouped.pending.reduce(
-    (sum, order) => sum + orderItemsCount(order),
-    0,
-  );
-  const oldest = [...grouped.pending].sort((a, b) => a.createdAt - b.createdAt)[0];
-
   const advance = (order: Order) => {
     if (order.status !== "ready") {
-      updateOrderStatus(order.id, "ready");
+      void updateOrderStatus(order.id, "ready");
       notify(
         order.serviceType === "dine_in"
           ? `${order.code} lista. El mesero la sirve en la mesa ${order.tableNumber}`
@@ -88,7 +87,7 @@ export default function KitchenApp() {
 
   const moveBack = (order: Order) => {
     if (order.status === "ready") {
-      updateOrderStatus(order.id, "pending");
+      void updateOrderStatus(order.id, "pending");
       notify(`${order.code} volvió a pendientes`, "info");
     }
   };
@@ -126,10 +125,10 @@ export default function KitchenApp() {
           </button>
           <RoleSwitcher />
           <div className="kitchen-user">
-            <Avatar name="Beto Domínguez" size="sm" tone="green" />
+            <Avatar name={chefName} size="sm" tone="green" />
             <span>
-              <strong>Beto</strong>
-              <small>Taquero</small>
+              <strong>{chefName.split(" ")[0]}</strong>
+              <small>{chef?.role ?? "Taquero"}</small>
             </span>
           </div>
         </div>
@@ -143,104 +142,31 @@ export default function KitchenApp() {
               Servicio en vivo
             </span>
             <h1>Cocina en <em>movimiento</em></h1>
-            <p>Arrastra el ritmo: cada pedido cuenta con su tiempo desde que entró.</p>
+            <p>Comandas en orden de llegada. Marca cada una al terminar.</p>
           </div>
           <div className="kitchen-head__actions">
-            <button type="button" className="kitchen-tool" onClick={() => notify("Turno de cocina enviado a impresión", "info")}>
-              <Printer size={16} />
-              Imprimir turno
-            </button>
             <button
               type="button"
-              className={`kitchen-tool kitchen-tool--accent ${paused ? "is-paused" : ""}`}
+              className="kitchen-tool"
               onClick={() => {
-                setPaused((value) => !value);
-                notify(paused ? "Cocina reanudada" : "Cocina pausada", "info");
+                const sorted = [...kitchenOrders].sort(
+                  (a, b) => a.createdAt - b.createdAt,
+                );
+                void import("../lib/pdf")
+                  .then(({ downloadKitchenTurnPdf }) => {
+                    downloadKitchenTurnPdf(sorted, storeInfo);
+                    notify("PDF del turno generado. Imprímelo cuando quieras.", "info");
+                  })
+                  .catch(() => {
+                    notify("No se pudo generar el PDF del turno.", "error");
+                  });
               }}
             >
-              {paused ? <Play size={16} /> : <Pause size={16} />}
-              {paused ? "Reanudar" : "Pausar"}
+              <Printer size={16} />
+              Generar PDF del turno
             </button>
           </div>
         </div>
-
-        <div className="kitchen-stats">
-          <div className="kitchen-stat">
-            <span className="kitchen-stat__icon kitchen-stat__icon--amber">
-              <UtensilsCrossed size={18} />
-            </span>
-            <div>
-              <small>Pedidos en cocina</small>
-              <strong>{kitchenOrders.length}</strong>
-            </div>
-            <span className="kitchen-stat__trend">en vivo</span>
-          </div>
-          <div className="kitchen-stat">
-            <span className="kitchen-stat__icon kitchen-stat__icon--red">
-              <Flame size={18} />
-            </span>
-            <div>
-              <small>Tacos por preparar</small>
-              <strong>{pendingItems}</strong>
-            </div>
-            <span className="kitchen-stat__trend">{grouped.pending.length} comandas</span>
-          </div>
-          <div className="kitchen-stat">
-            <span className="kitchen-stat__icon kitchen-stat__icon--green">
-              <Timer size={18} />
-            </span>
-            <div>
-              <small>Más antiguo</small>
-              <strong>{oldest ? `${minutesAgo(oldest.createdAt)} min` : "—"}</strong>
-            </div>
-            <span className="kitchen-stat__trend">ritmo estable</span>
-          </div>
-          <div className="kitchen-connection">
-            <Wifi size={16} />
-            <span>
-              <strong>Sistema sincronizado</strong>
-              <small>Última actualización ahora</small>
-            </span>
-            <span className="live-dot" />
-          </div>
-        </div>
-
-        <div className="kitchen-tables">
-          <div className="kitchen-tables__head">
-            <span className="kitchen-tables__icon"><UtensilsCrossed size={16} /></span>
-            <div>
-              <strong>Mesas activas</strong>
-              <small>El mesero sirve las comandas de mesa</small>
-            </div>
-            <span className="kitchen-tables__count">{dineInOrders.length} en mesa</span>
-          </div>
-          <div className="kitchen-tables__list">
-            {dineInOrders.length === 0 && (
-              <span className="kitchen-tables__empty">No hay pedidos en mesa ahora mismo.</span>
-            )}
-            {dineInOrders.map((order) => (
-              <div
-                className={`kitchen-table-chip kitchen-table-chip--${order.status}`}
-                key={order.id}
-              >
-                <span className="kitchen-table-chip__number">{order.tableNumber}</span>
-                <span className="kitchen-table-chip__copy">
-                  <strong>{order.code}</strong>
-                  <small>{order.tableZone} · {groupedLabel(order)}</small>
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {paused && (
-          <div className="kitchen-paused">
-            <Pause size={18} />
-            <strong>Cocina en pausa.</strong>
-            <span>Los pedidos nuevos seguirán entrando a la cola.</span>
-            <button type="button" onClick={() => setPaused(false)}>Reanudar servicio</button>
-          </div>
-        )}
 
         <div className="kitchen-tabs" role="tablist" aria-label="Columnas de cocina">
           {columns.map((column) => (
@@ -298,8 +224,19 @@ export default function KitchenApp() {
                       now={now}
                       onAdvance={() => advance(order)}
                       onBack={() => moveBack(order)}
-                      onPrint={() => notify(`Comanda ${order.code} enviada a impresión`, "info")}
-                      disabled={paused}
+                      onPrint={() => {
+                        void import("../lib/pdf")
+                          .then(({ downloadKitchenOrderPdf }) => {
+                            downloadKitchenOrderPdf(order, storeInfo);
+                            notify(
+                              `PDF de la comanda ${order.code} generado. Imprímelo cuando quieras.`,
+                              "info",
+                            );
+                          })
+                          .catch(() => {
+                            notify("No se pudo generar el PDF de la comanda.", "error");
+                          });
+                      }}
                     />
                   ))}
               </div>
@@ -310,7 +247,7 @@ export default function KitchenApp() {
 
       <footer className="kitchen-footer">
         <span>
-          <span className="live-dot" /> Turno activo · Beto Domínguez
+          <span className="live-dot" /> Turno activo · {chefName}
         </span>
         <span>DomiTacos · Cocina display v2.0</span>
         <span className="kitchen-footer__hint">
@@ -327,14 +264,12 @@ function KitchenCard({
   onAdvance,
   onBack,
   onPrint,
-  disabled,
 }: {
   order: Order;
   now: number;
   onAdvance: () => void;
   onBack: () => void;
   onPrint: () => void;
-  disabled: boolean;
 }) {
   const elapsed = Math.max(0, Math.floor((now - order.createdAt) / 60_000));
   const tone = elapsed >= 20 ? "late" : elapsed >= 12 ? "warn" : "fresh";
@@ -414,8 +349,8 @@ function KitchenCard({
           <button
             type="button"
             onClick={onPrint}
-            aria-label={`Imprimir ${order.code}`}
-            title="Imprimir comanda"
+            aria-label={`Generar PDF de ${order.code}`}
+            title="Generar PDF de la comanda"
           >
             <Printer size={14} />
           </button>
@@ -423,7 +358,6 @@ function KitchenCard({
             <button
               type="button"
               onClick={onBack}
-              disabled={disabled}
               aria-label="Regresar estado"
               title="Regresar estado"
             >
@@ -435,7 +369,7 @@ function KitchenCard({
           type="button"
           className={`kds-action kds-action--${order.status}`}
           onClick={onAdvance}
-          disabled={disabled || order.status === "ready"}
+          disabled={order.status === "ready"}
         >
           {actionLabel}
           {actionIcon}
