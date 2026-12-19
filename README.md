@@ -5,7 +5,7 @@ Funciona sin base de datos: todo el estado se guarda en `localStorage`.
 
 ## Demo
 
-- Cliente: menú, carrito, pedido en mesa o domicilio, seguimiento.
+- Cliente: menú, carrito, pedido a domicilio y seguimiento.
 - Administrador: resumen, pedidos, mesas y cobros, menú, equipo, reportes y exportación CSV.
 - Taquero: cocina en vivo con dos estados, pendiente y listo. Cada comanda muestra la mesa.
 - Mesero: toma comandas, sirve, cobra mesas y libera la mesa. No muestra ventas del día.
@@ -17,6 +17,18 @@ La app es instalable como PWA: en Android/escritorio aparece la opción nativa y
 Cambia de rol y de tema desde el selector "Ver como" en la esquina superior derecha.
 El modo claro es el predeterminado; el modo oscuro se activa desde ese mismo panel.
 Para volver a los datos iniciales usa **Reiniciar datos demo**.
+
+## Confirmación por WhatsApp
+
+Cada pedido ofrece un enlace `wa.me` con el resumen completo, pero abrir WhatsApp no confirma que el mensaje se haya enviado o recibido. Administración, Mesero y Domicilios registran manualmente la validación después de comprobar el mensaje. Hasta entonces, el cliente conserva el recibo, pero no puede ver el seguimiento del pedido.
+
+Copia `.env.example` a `.env` y ajusta el número del restaurante:
+
+```env
+VITE_WHATSAPP_NUMBER=573105552214
+```
+
+El flujo actual usa `wa.me` (click-to-chat). Para enviar confirmaciones automáticas con WhatsApp Cloud API y validar por webhook, revisa [`docs/WHATSAPP.md`](docs/WHATSAPP.md).
 
 ## Repositorio y demo online
 
@@ -54,4 +66,9 @@ El proyecto incluye `netlify.toml` con:
 - Caché para assets e `index.html`
 
 Para desplegar: conecta el repositorio en Netlify o arrastra la carpeta `dist` al panel de Netlify.
-No requiere variables de entorno ni base de datos.
+
+La app funciona sin base de datos (`VITE_DATA_MODE=local`). Para usar Postgres
+en producción, configura las variables de Supabase y sigue
+[`docs/backend-supabase.md`](docs/backend-supabase.md). La variable
+`VITE_WHATSAPP_NUMBER` solo define el número de contacto para la confirmación
+por WhatsApp.

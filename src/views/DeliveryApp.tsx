@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   Bike,
@@ -24,27 +24,100 @@ import {
 import { useApp } from "../store";
 import { Avatar, Brand, Modal, RoleSwitcher, StatusBadge, useToast } from "../components/UI";
 import type { Order } from "../types";
-import { formatClock, money, orderItemsCount, timeAgo } from "../lib";
+import {
+  PAYMENT_LABELS,
+  formatClock,
+  money,
+  orderItemsCount,
+  timeAgo,
+} from "../lib";
+import { calculateTeamShiftProgress } from "../lib/shiftProgress";
+import { deliveryStatusAfterRouteAction } from "../lib/orderActions";
+import {
+  isWhatsappConfirmationVerified,
+} from "../lib/whatsappConfirmation";
+import { buildCustomerWhatsAppChatLink } from "../lib/whatsapp";
 
 const COURIER = "Diego Ramírez";
 
+function formatShiftMinutes(minutes: number): string {
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  if (hours === 0) return `${remainingMinutes} min`;
+  if (remainingMinutes === 0) return `${hours} h`;
+  return `${hours} h ${remainingMinutes} min`;
+}
+
 export default function DeliveryApp() {
-  const { state, updateOrderStatus } = useApp();
+  const {
+    state,
+    storeInfo,
+    staffSession,
+    canConfirmOrderWhatsApp,
+    updateOrderStatus,
+    confirmOrderWhatsApp,
+  } = useApp();
   const { notify } = useToast();
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [routeRequest, setRouteRequest] = useState<{
+    order: Order;
+    updateStatus: boolean;
+  } | null>(null);
   const [completedOpen, setCompletedOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const updateTime = () => setNow(Date.now());
+    const interval = window.setInterval(updateTime, 60_000);
+    document.addEventListener("visibilitychange", updateTime);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", updateTime);
+    };
+  }, []);
+
+  const courier = useMemo(() => {
+    if (!staffSession) {
+      return state.staff.find((member) => member.role === "Domiciliario");
+    }
+    return (
+      state.staff.find((member) => member.profileId === staffSession.id) ??
+      state.staff.find(
+        (member) =>
+          member.role === "Domiciliario" &&
+          member.name.trim().toLowerCase() ===
+            staffSession.fullName.trim().toLowerCase(),
+      ) ??
+      state.staff.find((member) => member.role === "Domiciliario")
+    );
+  }, [staffSession, state.staff]);
+  const courierName = courier?.name ?? staffSession?.fullName ?? COURIER;
+  const courierRating =
+    courier?.rating !== undefined ? courier.rating.toFixed(1) : "—";
+  const courierDeliveries = courier?.deliveries ?? 0;
+  const selectedOrder = useMemo(
+    () =>
+      state.orders.find((order) => order.id === selectedOrderId) ?? null,
+    [state.orders, selectedOrderId],
+  );
+
+  const goHome = () => {
+    setSelectedOrderId(null);
+    setCompletedOpen(false);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
 
   const readyOrders = state.orders.filter(
     (order) =>
       order.serviceType === "delivery" &&
       order.status === "ready" &&
-      (!order.courier || order.courier === COURIER),
+      (!order.courier || order.courier === courierName),
   );
   const activeOrders = state.orders.filter(
     (order) =>
       order.serviceType === "delivery" &&
       (order.status === "picked_up" || order.status === "on_the_way") &&
-      (!order.courier || order.courier === COURIER),
+      (!order.courier || order.courier === courierName),
   );
   const completedOrders = useMemo(
     () =>
@@ -53,26 +126,105 @@ export default function DeliveryApp() {
         .sort((a, b) => b.updatedAt - a.updatedAt),
     [state.orders],
   );
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  const completedToday = completedOrders.filter(
+    (order) => order.updatedAt >= todayStart.getTime(),
+  );
+  const earningsToday = completedToday.reduce(
+    (sum, order) => sum + (order.deliveryFee ?? 0) + (order.tip ?? 0),
+    0,
+  );
+  const tipsToday = completedToday.reduce(
+    (sum, order) => sum + (order.tip ?? 0),
+    0,
+  );
+  const activeDue = activeOrders.reduce(
+    (sum, order) => sum + (order.paidAt ? 0 : order.total),
+    0,
+  );
+  const effectiveness =
+    completedOrders.length + activeOrders.length > 0
+      ? Math.round(
+          (completedOrders.length /
+            (completedOrders.length + activeOrders.length)) *
+            100,
+        )
+      : 0;
+  const teamShiftProgress = useMemo(
+    () => calculateTeamShiftProgress(state.staff, now),
+    [state.staff, now],
+  );
+  const shiftProgressPercent = teamShiftProgress.averagePercent ?? 0;
+  const teamPeopleLabel =
+    teamShiftProgress.includedCount === 1
+      ? "1 persona"
+      : `${teamShiftProgress.includedCount} personas`;
+  const shiftProgressDetails =
+    teamShiftProgress.averagePercent === null
+      ? "Sin turnos activos válidos"
+      : `${formatShiftMinutes(teamShiftProgress.elapsedMinutes)} de ${formatShiftMinutes(teamShiftProgress.scheduledMinutes)} programadas · ${teamPeopleLabel}`;
 
   const acceptOrder = (order: Order) => {
-    updateOrderStatus(order.id, "picked_up", COURIER);
+    void updateOrderStatus(order.id, "picked_up", courierName);
     notify(`Pedido ${order.code} recogido. ¡Buen camino!`);
   };
   const startRoute = (order: Order) => {
-    updateOrderStatus(order.id, "on_the_way", COURIER);
-    notify(`Pedido ${order.code} en camino a ${order.customerName.split(" ")[0]}`);
+    setRouteRequest({ order, updateStatus: true });
+  };
+  const viewRoute = (order: Order) => {
+    setRouteRequest({ order, updateStatus: false });
+  };
+  const finishRouteStart = (order: Order, provider?: "maps" | "waze") => {
+    const nextStatus = deliveryStatusAfterRouteAction(
+      routeRequest?.updateStatus ?? false,
+    );
+    if (nextStatus) {
+      void updateOrderStatus(order.id, nextStatus, courierName);
+      notify(
+        provider
+          ? `Pedido ${order.code} en camino a ${order.customerName.split(" ")[0]}. Abriendo ${
+              provider === "maps" ? "Google Maps" : "Waze"
+            }.`
+          : `Pedido ${order.code} en camino a ${order.customerName.split(" ")[0]}. Puedes abrir la ruta desde el detalle.`,
+      );
+      setSelectedOrderId(null);
+    }
+    setRouteRequest(null);
+  };
+  const chooseRouteApp = (order: Order, provider: "maps" | "waze") => {
+    finishRouteStart(order, provider);
+  };
+  const continueWithoutNavigation = (order: Order) => {
+    finishRouteStart(order);
   };
   const deliver = (order: Order) => {
-    updateOrderStatus(order.id, "delivered", COURIER);
+    void updateOrderStatus(order.id, "delivered", courierName);
     notify(`Pedido ${order.code} entregado. ¡Bien hecho!`);
-    setSelectedOrder(null);
+    setSelectedOrderId(null);
+  };
+
+  const confirmWhatsApp = async (orderId: string) => {
+    try {
+      await confirmOrderWhatsApp(orderId);
+      notify("Validación de WhatsApp registrada", "success");
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar la validación. Inténtalo de nuevo.",
+        "error",
+      );
+    }
   };
 
   return (
     <div className="delivery-app">
       <header className="delivery-topbar">
         <div className="delivery-topbar__brand">
-          <Brand />
+          <button type="button" className="brand-button" onClick={goHome} aria-label="Ir al inicio">
+            <Brand />
+          </button>
           <span className="courier-mode">
             <Bike size={13} />
             Modo domiciliario
@@ -87,9 +239,9 @@ export default function DeliveryApp() {
             <MessageCircle size={17} />
           </button>
           <div className="courier-user">
-            <Avatar name={COURIER} size="sm" tone="green" />
+            <Avatar name={courierName} size="sm" tone="green" />
             <span>
-              <strong>{COURIER}</strong>
+              <strong>{courierName}</strong>
               <small>Domiciliario</small>
             </span>
           </div>
@@ -102,6 +254,7 @@ export default function DeliveryApp() {
             <span className="eyebrow eyebrow--small">
               <span className="eyebrow__line" />
               {new Intl.DateTimeFormat("es-CO", {
+                timeZone: "America/Bogota",
                 weekday: "long",
                 day: "numeric",
                 month: "long",
@@ -115,13 +268,17 @@ export default function DeliveryApp() {
               <Clock3 size={17} />
             </span>
             <span>
-              <small>Turno actual</small>
-              <strong>12:00 p.m. – 8:00 p.m.</strong>
+              <small>Avance del equipo</small>
+              <strong>
+                {teamShiftProgress.averagePercent === null
+                  ? "—"
+                  : `${teamShiftProgress.averagePercent}%`}
+              </strong>
             </span>
             <span className="delivery-shift__progress">
-              <span style={{ width: "46%" }} />
+              <span style={{ width: `${shiftProgressPercent}%` }} />
             </span>
-            <small>46% completado</small>
+            <small>{shiftProgressDetails}</small>
           </div>
         </div>
 
@@ -135,7 +292,7 @@ export default function DeliveryApp() {
               <strong>{completedOrders.length}</strong>
             </div>
             <span className="delivery-stat__foot">
-              <TrendingUp size={12} /> +2 hoy
+              <TrendingUp size={12} /> {completedToday.length} hoy
             </span>
           </div>
           <div className="delivery-stat">
@@ -154,9 +311,11 @@ export default function DeliveryApp() {
             </span>
             <div>
               <small>Ganancias de hoy</small>
-              <strong>$38.400</strong>
+              <strong>{money(earningsToday)}</strong>
             </div>
-            <span className="delivery-stat__foot">+ $9.600 propinas</span>
+            <span className="delivery-stat__foot">
+              + {money(tipsToday)} propinas
+            </span>
           </div>
           <div className="delivery-stat">
             <span className="delivery-stat__icon delivery-stat__icon--blue">
@@ -164,9 +323,9 @@ export default function DeliveryApp() {
             </span>
             <div>
               <small>Calificación</small>
-              <strong>4.9</strong>
+              <strong>{courierRating}</strong>
             </div>
-            <span className="delivery-stat__foot">420 entregas</span>
+            <span className="delivery-stat__foot">{courierDeliveries} entregas</span>
           </div>
         </div>
 
@@ -190,7 +349,7 @@ export default function DeliveryApp() {
                       key={order.id}
                       order={order}
                       onAccept={() => acceptOrder(order)}
-                      onOpen={() => setSelectedOrder(order)}
+                      onOpen={() => setSelectedOrderId(order.id)}
                     />
                   ))}
                 </div>
@@ -223,8 +382,9 @@ export default function DeliveryApp() {
                       key={order.id}
                       order={order}
                       onStart={() => startRoute(order)}
+                      onViewRoute={() => viewRoute(order)}
                       onDeliver={() => deliver(order)}
-                      onOpen={() => setSelectedOrder(order)}
+                      onOpen={() => setSelectedOrderId(order.id)}
                     />
                   ))}
                 </div>
@@ -273,37 +433,61 @@ export default function DeliveryApp() {
           </div>
 
           <aside className="delivery-side">
-            <DeliveryMap orders={[...activeOrders, ...readyOrders]} onOpen={() => {
-              if (activeOrders[0]) setSelectedOrder(activeOrders[0]);
-            }} />
-
             <div className="delivery-turn-card">
               <div className="delivery-turn-card__head">
-                <span className="eyebrow eyebrow--small">Tu turno</span>
-                <span className="courier-online"><span className="live-dot" /> Activo</span>
+                <span className="eyebrow eyebrow--small">Jornada del equipo</span>
+                <span
+                  className={`courier-online ${
+                    teamShiftProgress.includedCount ? "" : "courier-online--empty"
+                  }`}
+                  aria-live="polite"
+                >
+                  <span
+                    className={
+                      teamShiftProgress.includedCount
+                        ? "live-dot"
+                        : "delivery-shift__empty-dot"
+                    }
+                  />
+                  {teamShiftProgress.includedCount
+                    ? `${teamPeopleLabel} elegibles`
+                    : "Sin horarios"}
+                </span>
               </div>
               <div className="delivery-turn-card__earnings">
-                <small>Ganancias estimadas</small>
-                <strong>$52.800</strong>
-                <span>Incluye propinas y bonificación</span>
+                <small>Ganancias de hoy</small>
+                <strong>{money(earningsToday)}</strong>
+                <span>Incluye domicilios y propinas</span>
               </div>
               <div className="delivery-turn-card__metrics">
                 <div>
-                  <strong>8</strong>
+                  <strong>{completedToday.length}</strong>
                   <small>Entregas</small>
                 </div>
                 <div>
-                  <strong>2.4 km</strong>
-                  <small>Distancia</small>
+                  <strong>{money(activeDue)}</strong>
+                  <small>Por cobrar</small>
                 </div>
                 <div>
-                  <strong>98%</strong>
+                  <strong>{effectiveness}%</strong>
                   <small>Efectividad</small>
                 </div>
               </div>
               <div className="delivery-turn-card__meter">
-                <div><span>Meta del turno</span><strong>8/12</strong></div>
-                <div className="delivery-turn-card__bar"><span style={{ width: "66%" }} /></div>
+                <div>
+                  <span>Avance del equipo</span>
+                  <strong>
+                    {teamShiftProgress.averagePercent === null
+                      ? "—"
+                      : `${teamShiftProgress.averagePercent}%`}
+                  </strong>
+                </div>
+                <div className="delivery-turn-card__bar">
+                  <span style={{ width: `${shiftProgressPercent}%` }} />
+                </div>
+                <small className="delivery-turn-card__shift-details">
+                  {shiftProgressDetails}
+                </small>
               </div>
             </div>
 
@@ -315,7 +499,7 @@ export default function DeliveryApp() {
                 <strong>¿Necesitas ayuda?</strong>
                 <p>Central de domiciliarios</p>
               </div>
-              <a href="tel:3001234567" className="icon-button icon-button--soft" aria-label="Llamar central">
+              <a href="tel:3105552214" className="icon-button icon-button--soft" aria-label="Llamar central">
                 <Phone size={15} />
               </a>
             </div>
@@ -333,16 +517,28 @@ export default function DeliveryApp() {
 
       <DeliveryOrderModal
         order={selectedOrder}
-        onClose={() => setSelectedOrder(null)}
+        onClose={() => setSelectedOrderId(null)}
+        canConfirmWhatsapp={canConfirmOrderWhatsApp}
+        onWhatsAppConfirm={confirmWhatsApp}
+        onViewRoute={(order) => viewRoute(order)}
         onStart={(order) => {
           startRoute(order);
-          setSelectedOrder(null);
+          setSelectedOrderId(null);
         }}
         onDeliver={(order) => deliver(order)}
         onAccept={(order) => {
           acceptOrder(order);
-          setSelectedOrder(null);
+          setSelectedOrderId(null);
         }}
+      />
+
+      <RouteChoiceModal
+        order={routeRequest?.order ?? null}
+        city={storeInfo.city}
+        startRoute={routeRequest?.updateStatus ?? false}
+        onClose={() => setRouteRequest(null)}
+        onChoose={chooseRouteApp}
+        onContinueWithoutApp={continueWithoutNavigation}
       />
     </div>
   );
@@ -406,7 +602,7 @@ function ReadyOrderCard({
         <div className="delivery-card__meta">
           <span><Navigation size={13} /> 2.4 km</span>
           <span><Bike size={13} /> 12 min aprox.</span>
-          <span><CreditCard size={13} /> {order.paymentMethod === "cash" ? "Efectivo" : "Pagado"}</span>
+          <span><CreditCard size={13} /> {order.paidAt ? "Pagado" : `${PAYMENT_LABELS[order.paymentMethod]} · Cobrar`}</span>
         </div>
       </div>
       <div className="delivery-card__actions">
@@ -425,15 +621,18 @@ function ReadyOrderCard({
 function ActiveOrderCard({
   order,
   onStart,
+  onViewRoute,
   onDeliver,
   onOpen,
 }: {
   order: Order;
   onStart: () => void;
+  onViewRoute: () => void;
   onDeliver: () => void;
   onOpen: () => void;
 }) {
   const onTheWay = order.status === "on_the_way";
+  const customerWhatsAppLink = buildCustomerWhatsAppChatLink(order.phone);
   return (
     <article className={`delivery-card delivery-card--active ${onTheWay ? "is-on-way" : ""}`}>
       <div className="delivery-card__head">
@@ -456,24 +655,44 @@ function ActiveOrderCard({
             <strong>{order.address}</strong>
             <span>{order.addressNotes || "Sin indicaciones adicionales"}</span>
           </div>
-          <a href={`https://maps.google.com/?q=${encodeURIComponent(order.address)}`} target="_blank" rel="noreferrer" className="icon-button icon-button--soft" aria-label="Abrir en mapas">
-            <ExternalLink size={15} />
-          </a>
+          <button
+            type="button"
+            className="icon-button icon-button--soft"
+            onClick={onViewRoute}
+            aria-label="Ver dirección en mapas"
+            title="Ver dirección en Google Maps o Waze"
+          >
+            <MapPin size={15} />
+          </button>
         </div>
 
         <div className="delivery-active-customer">
           <Avatar name={order.customerName} />
           <div>
             <strong>{order.customerName}</strong>
-            <span>{orderItemsCount(order)} ítems · {money(order.total)} · {order.paymentMethod === "cash" ? "Cobrar en efectivo" : "Pagado"}</span>
+            <span>{orderItemsCount(order)} ítems · {money(order.total)} · {order.paidAt ? "Pagado" : `Cobrar con ${PAYMENT_LABELS[order.paymentMethod]}`}</span>
           </div>
           <div className="delivery-active-customer__actions">
-            <a href={`tel:${order.phone}`} className="icon-button icon-button--soft" aria-label="Llamar">
+            <a
+              href={`tel:${order.phone}`}
+              className="icon-button icon-button--soft"
+              aria-label={`Llamar a ${order.customerName}`}
+              title={`Llamar a ${order.customerName}`}
+            >
               <Phone size={15} />
             </a>
-            <a href={`sms:${order.phone}`} className="icon-button icon-button--soft" aria-label="Enviar mensaje">
-              <MessageCircle size={15} />
-            </a>
+            {customerWhatsAppLink && (
+              <a
+                href={customerWhatsAppLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="icon-button icon-button--soft"
+                aria-label={`Abrir WhatsApp con ${order.customerName}`}
+                title={`Abrir WhatsApp con ${order.customerName}`}
+              >
+                <MessageCircle size={15} />
+              </a>
+            )}
           </div>
         </div>
 
@@ -506,58 +725,155 @@ function ActiveOrderCard({
   );
 }
 
-function DeliveryMap({ orders, onOpen }: { orders: Order[]; onOpen: () => void }) {
+function RouteChoiceModal({
+  order,
+  city,
+  startRoute,
+  onClose,
+  onChoose,
+  onContinueWithoutApp,
+}: {
+  order: Order | null;
+  city: string;
+  startRoute: boolean;
+  onClose: () => void;
+  onChoose: (order: Order, provider: "maps" | "waze") => void;
+  onContinueWithoutApp: (order: Order) => void;
+}) {
+  if (!order) return null;
+  const base = order.address || order.customerName;
+  const address = new RegExp(city.split(",")[0], "i").test(base)
+    ? base
+    : `${base}, ${city}`;
+  const encoded = encodeURIComponent(address);
   return (
-    <div className="delivery-map-card">
-      <div className="delivery-map-card__head">
-        <div>
-          <span className="eyebrow eyebrow--small">Mapa de ruta</span>
-          <h3>Zipaquirá, Cundinamarca</h3>
+    <Modal
+      open={Boolean(order)}
+      onClose={onClose}
+      className="route-choice-modal"
+      label="Elegir aplicación de ruta"
+    >
+      <div className="route-choice">
+        <div className="route-choice__head">
+          <span className="route-choice__icon">
+            <Navigation size={20} />
+          </span>
+          <div>
+            <span className="eyebrow eyebrow--small">
+              {startRoute ? "Iniciar ruta" : "Ver dirección"}
+            </span>
+            <h2>
+              {startRoute
+                ? "¿Con qué app vas a navegar?"
+                : "¿Dónde quieres ver la dirección?"}
+            </h2>
+            <p>{address}</p>
+          </div>
         </div>
-        <span className="live-pill"><span className="live-dot" /> En vivo</span>
-      </div>
-      <div className="delivery-map">
-        <div className="delivery-map__grid" />
-        <svg viewBox="0 0 420 300" fill="none" preserveAspectRatio="none" aria-hidden="true">
-          <path d="M45 235 C 100 230, 95 140, 165 145 S 250 225, 310 165 S 350 75, 385 75" stroke="#A63D32" strokeWidth="3.5" strokeLinecap="round" strokeDasharray="7 6" className="delivery-map__route" />
-          <path d="M45 235 C 100 230, 95 140, 165 145 S 250 225, 310 165 S 350 75, 385 75" stroke="#A63D32" strokeOpacity=".12" strokeWidth="10" strokeLinecap="round" />
-        </svg>
-        <span className="delivery-map__street delivery-map__street--one">Calle 4</span>
-        <span className="delivery-map__street delivery-map__street--two">Carrera 6</span>
-        <span className="delivery-map__pin delivery-map__pin--store"><Store size={14} /></span>
-        <span className="delivery-map__pin delivery-map__pin--one"><Home size={12} /></span>
-        <span className="delivery-map__pin delivery-map__pin--two"><Home size={12} /></span>
-        <span className="delivery-map__courier"><Bike size={18} /></span>
-        <div className="delivery-map__summary">
-          <span><strong>{orders.length}</strong> paradas</span>
-          <span><strong>8.6</strong> km</span>
-          <span><strong>~42</strong> min</span>
+        <div className="route-choice__apps">
+          <a
+            className="route-choice__app"
+            href={`https://www.google.com/maps/dir/?api=1&destination=${encoded}`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => onChoose(order, "maps")}
+          >
+            <span className="route-choice__app-icon route-choice__app-icon--maps">
+              <MapPin size={20} />
+            </span>
+            <span>
+              <strong>Google Maps</strong>
+              <small>Abrir la dirección y navegar</small>
+            </span>
+            <ExternalLink size={15} />
+          </a>
+          <a
+            className="route-choice__app"
+            href={`https://waze.com/ul?q=${encoded}&navigate=yes`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={() => onChoose(order, "waze")}
+          >
+            <span className="route-choice__app-icon route-choice__app-icon--waze">
+              <Navigation size={20} />
+            </span>
+            <span>
+              <strong>Waze</strong>
+              <small>Abrir la ruta en Waze</small>
+            </span>
+            <ExternalLink size={15} />
+          </a>
         </div>
-        <button type="button" className="delivery-map__open" onClick={onOpen}>
-          Abrir ruta
-          <ChevronRight size={14} />
-        </button>
+        <div className="route-choice__actions">
+          {startRoute && (
+            <button
+              type="button"
+              className="btn btn--primary btn--full"
+              onClick={() => onContinueWithoutApp(order)}
+            >
+              Continuar sin abrir mapas
+            </button>
+          )}
+          <button type="button" className="btn btn--ghost" onClick={onClose}>
+            Cancelar
+          </button>
+        </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
 function DeliveryOrderModal({
   order,
   onClose,
+  canConfirmWhatsapp,
+  onWhatsAppConfirm,
+  onViewRoute,
   onStart,
   onDeliver,
   onAccept,
 }: {
   order: Order | null;
   onClose: () => void;
+  canConfirmWhatsapp: boolean;
+  onWhatsAppConfirm: (orderId: string) => Promise<void>;
+  onViewRoute: (order: Order) => void;
   onStart: (order: Order) => void;
   onDeliver: (order: Order) => void;
   onAccept: (order: Order) => void;
 }) {
+  const { state, staffSession } = useApp();
+  const { notify } = useToast();
+  const [confirmingWhatsApp, setConfirmingWhatsApp] = useState(false);
   if (!order) return null;
   const isReady = order.status === "ready";
   const isOnTheWay = order.status === "on_the_way";
+  const whatsappConfirmed = isWhatsappConfirmationVerified({
+    confirmedAt: order.whatsappConfirmedAt,
+    confirmedBy: order.whatsappConfirmedBy,
+  });
+  const confirmerName =
+    state.staff.find(
+      (member) => member.profileId === order.whatsappConfirmedBy,
+    )?.name ??
+    (staffSession && staffSession.id === order.whatsappConfirmedBy
+      ? staffSession.fullName
+      : "Personal autorizado");
+  const confirmWhatsApp = async () => {
+    setConfirmingWhatsApp(true);
+    try {
+      await onWhatsAppConfirm(order.id);
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar la validación. Inténtalo de nuevo.",
+        "error",
+      );
+    } finally {
+      setConfirmingWhatsApp(false);
+    }
+  };
   return (
     <Modal
       open={Boolean(order)}
@@ -603,9 +919,24 @@ function DeliveryOrderModal({
           </div>
         </div>
         <div className="delivery-detail__meta">
-          <span><Navigation size={13} /> 2.4 km · 12 min</span>
-          <span><CreditCard size={13} /> {order.paymentMethod === "cash" ? "Cobrar en efectivo" : "Pagado con tarjeta"}</span>
+          <span><CreditCard size={13} /> {order.paidAt ? "Pagado" : `Cobrar con ${PAYMENT_LABELS[order.paymentMethod]}`}</span>
+          <button
+            type="button"
+            className="btn btn--outline btn--sm"
+            onClick={() => onViewRoute(order)}
+          >
+            <MapPin size={14} /> Ver en mapa
+          </button>
         </div>
+        {order.paymentNotes && (
+          <div className="delivery-detail__note">
+            <MessageCircle size={15} />
+            <span>
+              <strong>Nota del cliente</strong>
+              <small>{order.paymentNotes}</small>
+            </span>
+          </div>
+        )}
       </div>
 
       <div className="drawer-section">
@@ -626,6 +957,36 @@ function DeliveryOrderModal({
       <div className="drawer-totals">
         <div><span>Total pedido</span><strong>{money(order.total)}</strong></div>
         <div><span>Propina domiciliario</span><span>$4.000</span></div>
+      </div>
+
+      <div
+        className={`delivery-detail__whatsapp ${
+          whatsappConfirmed ? "is-confirmed" : "is-pending"
+        }`}
+      >
+        <div>
+          <strong>
+            {whatsappConfirmed
+              ? "WhatsApp verificado"
+              : "Validación de WhatsApp pendiente"}
+          </strong>
+          <small>
+            {whatsappConfirmed
+              ? `Validó ${confirmerName} · ${formatClock(order.whatsappConfirmedAt!)}`
+              : "Confirma solo después de comprobar el mensaje recibido."}
+          </small>
+        </div>
+        {!whatsappConfirmed && canConfirmWhatsapp && (
+          <button
+            type="button"
+            className="btn btn--outline btn--sm"
+            onClick={() => void confirmWhatsApp()}
+            disabled={confirmingWhatsApp}
+            aria-busy={confirmingWhatsApp}
+          >
+            {confirmingWhatsApp ? "Registrando…" : "Confirmar WhatsApp"}
+          </button>
+        )}
       </div>
 
       <div className="order-drawer__actions">

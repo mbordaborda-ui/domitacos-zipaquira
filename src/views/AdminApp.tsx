@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -19,11 +26,14 @@ import {
   ExternalLink,
   Flame,
   ImagePlus,
+  Info,
   LayoutDashboard,
   Leaf,
   MapPin,
+  MessageCircle,
   MoreHorizontal,
   Package,
+  PackageCheck,
   Pencil,
   Phone,
   Plus,
@@ -31,6 +41,8 @@ import {
   Search,
   ShoppingBag,
   SlidersHorizontal,
+  Smartphone,
+  Star,
   Store,
   Timer,
   Trash2,
@@ -43,6 +55,10 @@ import {
 } from "lucide-react";
 import { useApp } from "../store";
 import { Avatar, Brand, Modal, RoleSwitcher, StatusBadge, useToast } from "../components/UI";
+import {
+  buildCustomerOrderWhatsAppLink,
+  customerWhatsAppNumber,
+} from "../lib/whatsapp";
 import type {
   AdminView,
   Category,
@@ -50,6 +66,8 @@ import type {
   OrderStatus,
   PaymentMethod,
   Product,
+  Review,
+  StaffAccountProfile,
   StaffMember,
   StaffStatus,
 } from "../types";
@@ -57,19 +75,38 @@ import {
   compactMoney,
   downloadFile,
   formatClock,
+  formatSchedule,
   initials,
   money,
   orderEta,
   orderItemsCount,
+  parseSchedule,
   orderLocation,
   PAYMENT_LABELS,
+  PAYMENT_METHODS,
   statusLabelFor,
   statusProgress,
   tablePaymentSummary,
   toCsv,
   timeAgo,
 } from "../lib";
-import { STORE, TABLES } from "../data";
+import {
+  isWhatsappConfirmationVerified,
+} from "../lib/whatsappConfirmation";
+import {
+  canonicalizeCopPriceInput,
+  DEFAULT_NEW_PRODUCT_PRICE,
+  isValidCopProductPrice,
+  MAX_COP_PRODUCT_PRICE,
+  parseCopPriceInput,
+  sanitizeCopPriceInput,
+} from "../lib/productPrice";
+import { appRoleForStaffRole, staffShiftLabel } from "../lib/staffManagement";
+import {
+  getAdminOrderNotificationSummary,
+  getAdminUnreadOrderCount,
+} from "../lib/orderActions";
+import { TABLES } from "../data";
 
 const navItems: Array<{
   id: AdminView;
@@ -81,19 +118,224 @@ const navItems: Array<{
   { id: "orders", label: "Pedidos", short: "Pedidos", icon: <ClipboardList size={18} /> },
   { id: "tables", label: "Mesas y cobros", short: "Cobros", icon: <Wallet size={18} /> },
   { id: "products", label: "Menú y productos", short: "Menú", icon: <UtensilsCrossed size={18} /> },
+  { id: "reviews", label: "Reseñas", short: "Reseñas", icon: <Star size={18} /> },
   { id: "team", label: "Equipo", short: "Equipo", icon: <Users size={18} /> },
   { id: "reports", label: "Reportes", short: "Reportes", icon: <BarChart3 size={18} /> },
 ];
 
 const categories: Category[] = ["Tacos", "Especiales", "Para compartir", "Bebidas"];
+const MAX_SAVED_READ_NOTIFICATIONS = 2_000;
 
-const statusOrder: OrderStatus[] = [
-  "pending",
+function loadReadNotificationIds(storageKey: string): Set<string> {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(storageKey) ?? "[]");
+    return Array.isArray(saved)
+      ? new Set(saved.filter((id): id is string => typeof id === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveReadNotificationIds(storageKey: string, ids: Set<string>): void {
+  try {
+    window.localStorage.setItem(
+      storageKey,
+      JSON.stringify([...ids].slice(-MAX_SAVED_READ_NOTIFICATIONS)),
+    );
+  } catch {
+    // Notification read state is a convenience; the panel still works in memory.
+  }
+}
+
+type AdminStatusKey = "preparing" | "ready" | "on_the_way" | "delivered";
+
+const adminStatusOrder: AdminStatusKey[] = [
+  "preparing",
   "ready",
-  "picked_up",
   "on_the_way",
   "delivered",
 ];
+
+/**
+ * El admin no cambia estados a mano: los movimientos de cocina, mesero y
+ * domiciliario son los que actualizan el pedido. Aquí se agrupan para mostrar
+ * solo cuatro estados operativos.
+ */
+function adminStatusKey(order: Order): AdminStatusKey {
+  if (order.status === "delivered") return "delivered";
+  if (order.status === "ready") return "ready";
+  if (order.status === "picked_up" || order.status === "on_the_way") {
+    return "on_the_way";
+  }
+  return "preparing";
+}
+
+function adminStatusLabel(order: Order): string {
+  const key = adminStatusKey(order);
+  if (key === "delivered") {
+    return order.serviceType === "dine_in" ? "Servido" : "Entregado";
+  }
+  if (key === "ready") return "Preparado";
+  if (key === "on_the_way") return "En camino";
+  return "En preparación";
+}
+
+function adminStatusStep(order: Order): number {
+  return { preparing: 0, ready: 1, on_the_way: 2, delivered: 3 }[
+    adminStatusKey(order)
+  ];
+}
+
+function startOfDay(date = new Date()): number {
+  const value = new Date(date);
+  value.setHours(0, 0, 0, 0);
+  return value.getTime();
+}
+
+function startOfWeek(date = new Date()): number {
+  const value = new Date(date);
+  const offset = (value.getDay() + 6) % 7;
+  value.setDate(value.getDate() - offset);
+  value.setHours(0, 0, 0, 0);
+  return value.getTime();
+}
+
+function startOfMonth(date = new Date()): number {
+  const value = new Date(date);
+  value.setDate(1);
+  value.setHours(0, 0, 0, 0);
+  return value.getTime();
+}
+
+function sumOrderTotals(orders: Order[]): number {
+  return orders.reduce((sum, order) => sum + order.total, 0);
+}
+
+type ChartPeriod = "today" | "week" | "month";
+
+interface ChartData {
+  primary: number[];
+  secondary: number[];
+  labels: string[];
+  total: number;
+  previousTotal: number;
+  growth: number | null;
+}
+
+const HOUR_LABELS = Array.from({ length: 12 }, (_, index) => {
+  const hour = 10 + index;
+  const suffix = hour >= 12 ? "pm" : "am";
+  return `${hour > 12 ? hour - 12 : hour}${suffix}`;
+});
+
+const WEEK_LABELS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
+
+function startOfLocalDay(date: Date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+function localDayIndex(from: number, timestamp: number) {
+  return Math.round(
+    (startOfLocalDay(new Date(timestamp)) - startOfLocalDay(new Date(from))) / 86_400_000,
+  );
+}
+
+function formatGrowth(growth: number | null) {
+  if (growth === null) return "Sin datos previos";
+  const value = Math.abs(growth).toLocaleString("es-CO", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+  return `${growth >= 0 ? "+" : "−"}${value}%`;
+}
+
+function buildPeriodChart(orders: Order[], period: ChartPeriod, now = Date.now()): ChartData {
+  const paid = orders.filter(
+    (order): order is Order & { paidAt: number } => typeof order.paidAt === "number",
+  );
+  const nowDate = new Date(now);
+  let primary: number[];
+  let secondary: number[];
+  let labels: string[];
+
+  if (period === "today") {
+    labels = HOUR_LABELS;
+    primary = Array(12).fill(0);
+    secondary = Array(12).fill(0);
+    const todayStart = startOfLocalDay(nowDate);
+    const yesterdayStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - 1,
+    ).getTime();
+    const currentBucket = Math.min(11, Math.max(0, nowDate.getHours() - 10));
+    const toBucket = (timestamp: number) =>
+      Math.min(11, Math.max(0, new Date(timestamp).getHours() - 10));
+    paid.forEach((order) => {
+      const paidAt = order.paidAt;
+      if (paidAt >= todayStart && paidAt <= now) {
+        primary[toBucket(paidAt)] += order.total;
+      } else if (paidAt >= yesterdayStart && paidAt < yesterdayStart + 86_400_000) {
+        const bucket = toBucket(paidAt);
+        if (bucket <= currentBucket) secondary[bucket] += order.total;
+      }
+    });
+  } else if (period === "week") {
+    labels = WEEK_LABELS;
+    primary = Array(7).fill(0);
+    secondary = Array(7).fill(0);
+    const weekdayIndex = (nowDate.getDay() + 6) % 7;
+    const weekStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - weekdayIndex,
+    ).getTime();
+    const previousWeekStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate() - weekdayIndex - 7,
+    ).getTime();
+    paid.forEach((order) => {
+      const paidAt = order.paidAt;
+      if (paidAt >= weekStart && paidAt < weekStart + 7 * 86_400_000) {
+        const index = localDayIndex(weekStart, paidAt);
+        if (index >= 0 && index < 7) primary[index] += order.total;
+      } else if (paidAt >= previousWeekStart && paidAt < previousWeekStart + 7 * 86_400_000) {
+        const index = localDayIndex(previousWeekStart, paidAt);
+        if (index >= 0 && index < 7) secondary[index] += order.total;
+      }
+    });
+  } else {
+    const year = nowDate.getFullYear();
+    const month = nowDate.getMonth();
+    const monthStart = new Date(year, month, 1).getTime();
+    const nextMonthStart = new Date(year, month + 1, 1).getTime();
+    const previousMonthStart = new Date(year, month - 1, 1).getTime();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const bucketCount = Math.ceil(daysInMonth / 3);
+    labels = Array.from({ length: bucketCount }, (_, index) => String(index * 3 + 1));
+    primary = Array(bucketCount).fill(0);
+    secondary = Array(bucketCount).fill(0);
+    paid.forEach((order) => {
+      const paidAt = order.paidAt;
+      if (paidAt >= monthStart && paidAt < nextMonthStart) {
+        const day = new Date(paidAt).getDate();
+        const index = Math.min(bucketCount - 1, Math.floor((day - 1) / 3));
+        primary[index] += order.total;
+      } else if (paidAt >= previousMonthStart && paidAt < monthStart) {
+        const day = new Date(paidAt).getDate();
+        const index = Math.min(bucketCount - 1, Math.floor((day - 1) / 3));
+        secondary[index] += order.total;
+      }
+    });
+  }
+
+  const total = primary.reduce((sum, value) => sum + value, 0);
+  const previousTotal = secondary.reduce((sum, value) => sum + value, 0);
+  const growth = previousTotal > 0 ? ((total - previousTotal) / previousTotal) * 100 : null;
+  return { primary, secondary, labels, total, previousTotal, growth };
+}
 
 function greeting() {
   const hour = new Date().getHours();
@@ -114,31 +356,150 @@ function todayLabel() {
 export default function AdminApp() {
   const {
     state,
+    storeInfo,
+    updateStoreInfo,
+    staffSession,
     productById,
     toggleProductAvailability,
     deleteProduct,
     saveProduct,
-    trackOrder,
     addStaffMember,
+    updateStaffMember,
+    removeStaffMember,
     toggleStaffStatus,
     payTable,
+    payOrder,
+    confirmOrderWhatsApp,
     reopenTable,
+    deleteReview,
   } = useApp();
   const { notify } = useToast();
   const [view, setView] = useState<AdminView>("overview");
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const notificationsRef = useRef<HTMLDivElement>(null);
+  const notificationReadStorageKey =
+    `domitacos-admin-read-orders-v1:${staffSession?.id ?? state.role}`;
+  const [readNotificationIds, setReadNotificationIds] = useState<Set<string>>(
+    () => loadReadNotificationIds(notificationReadStorageKey),
+  );
+
+  const goHome = () => {
+    setView("overview");
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [trackingOrderId, setTrackingOrderId] = useState<string | null>(null);
+  const selectedOrder = useMemo(
+    () => state.orders.find((order) => order.id === selectedOrderId) ?? null,
+    [state.orders, selectedOrderId],
+  );
+  const trackingOrder = useMemo(
+    () => state.orders.find((order) => order.id === trackingOrderId) ?? null,
+    [state.orders, trackingOrderId],
+  );
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [deletingReview, setDeletingReview] = useState<Review | null>(null);
   const [storeOpen, setStoreOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [teamModalOpen, setTeamModalOpen] = useState(false);
+  const [editingTeamMember, setEditingTeamMember] =
+    useState<StaffMember | null>(null);
+  const [removingTeamMember, setRemovingTeamMember] =
+    useState<StaffMember | null>(null);
+  const [removingTeamMemberBusy, setRemovingTeamMemberBusy] = useState(false);
 
   const activeOrders = state.orders.filter((order) => order.status !== "delivered");
+  const orderNotifications = useMemo(
+    () => getAdminOrderNotificationSummary(state.orders),
+    [state.orders],
+  );
+  const unreadNotificationCount = getAdminUnreadOrderCount(
+    state.orders,
+    readNotificationIds,
+  );
   const completedOrders = state.orders.filter((order) => order.status === "delivered");
-  const sales = state.orders.reduce((sum, order) => sum + order.total, 0);
-  const avgTicket = state.orders.length ? Math.round(sales / state.orders.length) : 0;
-  const dineInCount = state.orders.filter((order) => order.serviceType === "dine_in").length;
-  const deliveryCount = state.orders.length - dineInCount;
+  const paidOrders = state.orders.filter((order) => Boolean(order.paidAt));
+  const sales = sumOrderTotals(paidOrders);
+  const pendingTotal = sumOrderTotals(
+    state.orders.filter((order) => !order.paidAt),
+  );
+  const salesToday = sumOrderTotals(
+    paidOrders.filter((order) => (order.paidAt ?? 0) >= startOfDay()),
+  );
+  const salesWeek = sumOrderTotals(
+    paidOrders.filter((order) => (order.paidAt ?? 0) >= startOfWeek()),
+  );
+  const salesMonth = sumOrderTotals(
+    paidOrders.filter((order) => (order.paidAt ?? 0) >= startOfMonth()),
+  );
+  const paidTodayCount = paidOrders.filter(
+    (order) => (order.paidAt ?? 0) >= startOfDay(),
+  ).length;
+  const avgTicket = paidOrders.length ? Math.round(sales / paidOrders.length) : 0;
+  const deliveredWithTime = completedOrders.filter(
+    (order) =>
+      order.updatedAt > order.createdAt && order.createdAt >= startOfDay(),
+  );
+  const averageMinutes = deliveredWithTime.length
+    ? Math.round(
+        deliveredWithTime.reduce(
+          (sum, order) => sum + (order.updatedAt - order.createdAt) / 60_000,
+          0,
+        ) / deliveredWithTime.length,
+      )
+    : 0;
+  const dineInCount = paidOrders.filter((order) => order.serviceType === "dine_in").length;
+  const deliveryCount = paidOrders.length - dineInCount;
+  const kitchenLoad = Math.min(
+    100,
+    Math.round(
+      (state.orders.filter(
+        (order) => order.status === "pending" || order.status === "ready",
+      ).length /
+        20) *
+        100,
+    ),
+  );
+  const adminStaff =
+    state.staff.find((member) => member.profileId === staffSession?.id) ??
+    state.staff.find((member) => member.role === "Administradora");
+  const adminName =
+    adminStaff?.name ?? staffSession?.fullName ?? "Administración DomiTacos";
+
+  const markNotificationRead = (orderId: string) => {
+    const next = new Set(readNotificationIds);
+    next.add(orderId);
+    setReadNotificationIds(next);
+    saveReadNotificationIds(notificationReadStorageKey, next);
+  };
+  const markAllNotificationsRead = () => {
+    const next = new Set(readNotificationIds);
+    state.orders
+      .filter((order) => order.status !== "delivered")
+      .forEach((order) => next.add(order.id));
+    setReadNotificationIds(next);
+    saveReadNotificationIds(notificationReadStorageKey, next);
+  };
+
+  useEffect(() => {
+    if (!notificationsOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!notificationsRef.current?.contains(event.target as Node)) {
+        setNotificationsOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNotificationsOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [notificationsOpen]);
 
   const openEditor = (product?: Product) => {
     setEditingProduct(product ?? null);
@@ -147,13 +508,65 @@ export default function AdminApp() {
 
   const handleDelete = () => {
     if (!deletingProduct) return;
-    deleteProduct(deletingProduct.id);
+    void deleteProduct(deletingProduct.id);
     notify(`${deletingProduct.name} eliminado del menú`, "info");
     setDeletingProduct(null);
   };
 
-  const handlePayTable = (tableNumber: number, method: PaymentMethod) => {
-    const amount = payTable(tableNumber, method);
+  const confirmWhatsApp = async (orderId: string) => {
+    try {
+      await confirmOrderWhatsApp(orderId);
+      notify("Validación de WhatsApp registrada", "success");
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar la validación. Inténtalo de nuevo.",
+        "error",
+      );
+    }
+  };
+
+  const handleDeleteReview = () => {
+    if (!deletingReview) return;
+    void deleteReview(deletingReview.id);
+    notify("Reseña eliminada", "info");
+    setDeletingReview(null);
+  };
+
+  const saveTeamMember = async (member: StaffMember) => {
+    if (editingTeamMember) {
+      await updateStaffMember(member);
+      notify(`Turno de ${member.name} actualizado`);
+    } else {
+      await addStaffMember(member);
+      notify(`${member.name} agregado al equipo`);
+    }
+    setTeamModalOpen(false);
+    setEditingTeamMember(null);
+  };
+
+  const confirmRemoveTeamMember = async () => {
+    if (!removingTeamMember || removingTeamMemberBusy) return;
+    setRemovingTeamMemberBusy(true);
+    try {
+      await removeStaffMember(removingTeamMember.id);
+      notify(`${removingTeamMember.name} fue retirado del equipo`);
+      setRemovingTeamMember(null);
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No se pudo retirar a la persona del equipo.",
+        "error",
+      );
+    } finally {
+      setRemovingTeamMemberBusy(false);
+    }
+  };
+
+  const handlePayTable = async (tableNumber: number, method: PaymentMethod) => {
+    const amount = await payTable(tableNumber, method);
     if (amount > 0) {
       notify(
         `Mesa ${tableNumber} cobrada: ${money(amount)} · ${PAYMENT_LABELS[method]}`,
@@ -163,9 +576,18 @@ export default function AdminApp() {
     }
   };
 
-  const handleReopenTable = (tableNumber: number) => {
-    if (reopenTable(tableNumber)) {
+  const handleReopenTable = async (tableNumber: number) => {
+    if (await reopenTable(tableNumber)) {
       notify(`Cuenta de la mesa ${tableNumber} reabierta`, "info");
+    }
+  };
+
+  const handlePayOrder = async (order: Order, method: PaymentMethod) => {
+    const amount = await payOrder(order.id, method);
+    if (amount > 0) {
+      notify(`Pedido ${order.code} cobrado: ${money(amount)} · ${PAYMENT_LABELS[method]}`);
+    } else {
+      notify("Este pedido ya está pagado", "info");
     }
   };
 
@@ -196,23 +618,30 @@ export default function AdminApp() {
         order.customerName,
         order.phone,
         orderLocation(order),
-        statusLabelFor(order),
+        adminStatusLabel(order),
         orderItemsCount(order),
         order.subtotal,
         order.deliveryFee,
         order.total,
-        order.paymentMethod === "card" ? "Tarjeta" : "Efectivo",
+        PAYMENT_LABELS[order.paymentMethod],
       ]),
     ];
-    downloadFile(`domitacos-pedidos-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(rows));
-    notify("Reporte de pedidos descargado en CSV");
+    try {
+      downloadFile(
+        `domitacos-pedidos-${new Date().toISOString().slice(0, 10)}.csv`,
+        toCsv(rows),
+      );
+      notify("Reporte de pedidos descargado en CSV");
+    } catch {
+      notify("No se pudo generar el reporte. Inténtalo de nuevo.", "error");
+    }
   };
 
   const headers: Record<AdminView, { eyebrow: string; title: string; subtitle: string }> = {
     overview: {
       eyebrow: `${todayLabel()} · Zipaquirá`,
-      title: `${greeting()}, Valentina`,
-      subtitle: `Esto es lo que está pasando hoy en ${STORE.name}.`,
+      title: `${greeting()}, ${adminName.split(" ")[0]}`,
+      subtitle: `Esto es lo que está pasando hoy en ${storeInfo.name}.`,
     },
     orders: {
       eyebrow: "Operación en vivo",
@@ -228,6 +657,11 @@ export default function AdminApp() {
       eyebrow: "Tu carta",
       title: "Menú y productos",
       subtitle: "Administra precios, disponibilidad y cada detalle del menú.",
+    },
+    reviews: {
+      eyebrow: "Voz del cliente",
+      title: "Reseñas",
+      subtitle: "Lee y modera las reseñas que tus clientes publican en el sitio.",
     },
     team: {
       eyebrow: "Gente DomiTacos",
@@ -246,7 +680,7 @@ export default function AdminApp() {
   return (
     <div className="admin-app">
       <aside className="admin-sidebar">
-        <button type="button" className="sidebar-brand" onClick={() => setView("overview")}>
+        <button type="button" className="sidebar-brand" onClick={goHome} aria-label="Ir al inicio">
           <Brand />
         </button>
         <button type="button" className="store-selector" onClick={() => setStoreOpen(true)}>
@@ -262,7 +696,7 @@ export default function AdminApp() {
 
         <nav className="admin-nav" aria-label="Navegación administrador">
           <span className="admin-nav__label">Principal</span>
-          {navItems.slice(0, 4).map((item) => (
+          {navItems.slice(0, 5).map((item) => (
             <button
               key={item.id}
               type="button"
@@ -277,7 +711,7 @@ export default function AdminApp() {
             </button>
           ))}
           <span className="admin-nav__label admin-nav__label--spaced">Equipo</span>
-          {navItems.slice(4).map((item) => (
+          {navItems.slice(5).map((item) => (
             <button
               key={item.id}
               type="button"
@@ -294,19 +728,19 @@ export default function AdminApp() {
           <div className="sidebar-status__head">
             <span className="live-dot" />
             <strong>Local abierto</strong>
-            <span>12:00 – 22:00</span>
+            <span>{formatSchedule(storeInfo.hours)}</span>
           </div>
           <div className="sidebar-status__meter">
-            <span style={{ width: "68%" }} />
+            <span style={{ width: `${kitchenLoad}%` }} />
           </div>
-          <small>68% de capacidad en cocina</small>
+          <small>{kitchenLoad}% de capacidad en cocina</small>
         </div>
 
         <div className="sidebar-user">
-          <Avatar name="Valentina Ruiz" />
+          <Avatar name={adminName} />
           <span>
-            <strong>Valentina Ruiz</strong>
-            <small>Administradora</small>
+            <strong>{adminName}</strong>
+            <small>Administración</small>
           </span>
           <MoreHorizontal size={17} />
         </div>
@@ -314,9 +748,14 @@ export default function AdminApp() {
 
       <div className="admin-main">
         <header className="admin-topbar">
-          <div className="admin-topbar__mobile-brand">
+          <button
+            type="button"
+            className="brand-button admin-topbar__mobile-brand"
+            onClick={goHome}
+            aria-label="Ir al inicio"
+          >
             <Brand />
-          </div>
+          </button>
           <div className="admin-topbar__crumb">
             <span>DomiTacos</span>
             <ChevronRight size={13} />
@@ -329,16 +768,138 @@ export default function AdminApp() {
             <div className="admin-role">
               <RoleSwitcher tone="light" />
             </div>
-            <button
-              type="button"
-              className="icon-button icon-button--soft admin-bell"
-              aria-label="Notificaciones"
-              onClick={() => notify("2 pedidos nuevos por revisar", "info")}
-            >
-              <Bell size={18} />
-              <i />
-            </button>
-            <Avatar name="Valentina Ruiz" size="sm" />
+            <div className="admin-notifications" ref={notificationsRef}>
+              <button
+                type="button"
+                className="icon-button icon-button--soft admin-bell"
+                aria-label={`Notificaciones: ${unreadNotificationCount} sin leer`}
+                aria-expanded={notificationsOpen}
+                aria-controls="admin-notifications-panel"
+                onClick={() => setNotificationsOpen((open) => !open)}
+              >
+                <Bell size={18} />
+                {unreadNotificationCount > 0 && (
+                  <span className="admin-bell__count">
+                    {unreadNotificationCount > 99
+                      ? "99+"
+                      : unreadNotificationCount}
+                  </span>
+                )}
+              </button>
+              {notificationsOpen && (
+                <section
+                  id="admin-notifications-panel"
+                  className="admin-notifications__panel"
+                  aria-label="Actividad reciente de pedidos"
+                >
+                  <div className="admin-notifications__head">
+                    <div>
+                      <span className="eyebrow eyebrow--small">
+                        Centro de actividad
+                      </span>
+                      <h2>Notificaciones</h2>
+                    </div>
+                    <span className="admin-notifications__live">
+                      <span className="live-dot" /> En vivo
+                    </span>
+                  </div>
+                  <div className="admin-notifications__summary">
+                    <div>
+                      <strong>{orderNotifications.pendingCount}</strong>
+                      <span>Pendientes</span>
+                    </div>
+                    <div>
+                      <strong>{orderNotifications.readyCount}</strong>
+                      <span>Listos</span>
+                    </div>
+                    <div>
+                      <strong>{orderNotifications.activeCount}</strong>
+                      <span>Activos</span>
+                    </div>
+                  </div>
+                  {unreadNotificationCount > 0 && (
+                    <button
+                      type="button"
+                      className="admin-notifications__mark-all"
+                      onClick={markAllNotificationsRead}
+                    >
+                      Marcar todo como leído
+                    </button>
+                  )}
+                  <div className="admin-notifications__list">
+                    {orderNotifications.recent.length ? (
+                      orderNotifications.recent.map((order) => (
+                        <button
+                          type="button"
+                          className={`admin-notification ${
+                            readNotificationIds.has(order.id) ? "is-read" : ""
+                          }`}
+                          key={order.id}
+                          onClick={() => {
+                            markNotificationRead(order.id);
+                            setSelectedOrderId(order.id);
+                            setNotificationsOpen(false);
+                          }}
+                        >
+                          <span
+                            className={`admin-notification__marker admin-notification__marker--${order.status}`}
+                          >
+                            {order.status === "ready" ? (
+                              <PackageCheck size={15} />
+                            ) : (
+                              <Clock3 size={15} />
+                            )}
+                          </span>
+                          <span className="admin-notification__copy">
+                            <strong>
+                              {order.status === "pending"
+                                ? "Pedido nuevo"
+                                : order.status === "ready"
+                                  ? order.serviceType === "dine_in"
+                                    ? "Listo para servir"
+                                    : "Listo para domicilio"
+                                  : order.status === "picked_up"
+                                    ? "Pedido recogido"
+                                    : order.status === "on_the_way"
+                                      ? "En camino"
+                                      : "En preparación"}
+                            </strong>
+                            <span>
+                              {order.code} · {order.customerName}
+                            </span>
+                            <small>
+                              {order.serviceType === "dine_in"
+                                ? `Mesa ${order.tableNumber}`
+                                : "Domicilio"}{" "}
+                              · {timeAgo(order.createdAt)}
+                            </small>
+                          </span>
+                          <ChevronRight size={15} />
+                        </button>
+                      ))
+                    ) : (
+                      <div className="admin-notifications__empty">
+                        <span><Check size={17} /></span>
+                        <strong>Todo al día</strong>
+                        <p>No hay pedidos activos que requieran atención.</p>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="admin-notifications__all"
+                    onClick={() => {
+                      setNotificationsOpen(false);
+                      setView("orders");
+                    }}
+                  >
+                    Ver todos los pedidos
+                    <ArrowUpRight size={15} />
+                  </button>
+                </section>
+              )}
+            </div>
+            <Avatar name={adminName} size="sm" />
           </div>
         </header>
 
@@ -368,7 +929,14 @@ export default function AdminApp() {
               </button>
             )}
             {view === "team" && (
-              <button type="button" className="btn btn--primary btn--sm" onClick={() => setTeamModalOpen(true)}>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                onClick={() => {
+                  setEditingTeamMember(null);
+                  setTeamModalOpen(true);
+                }}
+              >
                 <Plus size={16} />
                 Agregar al equipo
               </button>
@@ -383,19 +951,25 @@ export default function AdminApp() {
 
           {view === "overview" && (
             <Overview
-              sales={sales}
-              ordersCount={state.orders.length}
+              salesToday={salesToday}
+              salesWeek={salesWeek}
+              salesMonth={salesMonth}
+              pendingTotal={pendingTotal}
+              ordersCount={paidOrders.length}
+              paidTodayCount={paidTodayCount}
               avgTicket={avgTicket}
+              averageMinutes={averageMinutes}
               activeOrders={activeOrders}
               completedOrders={completedOrders}
-              onOrder={setSelectedOrder}
+              onOrder={(order) => setSelectedOrderId(order.id)}
               onShowOrders={() => setView("orders")}
+              onShowProducts={() => setView("products")}
             />
           )}
           {view === "orders" && (
             <OrdersView
               orders={state.orders}
-              onOrder={setSelectedOrder}
+              onOrder={(order) => setSelectedOrderId(order.id)}
               onShowProducts={() => setView("products")}
             />
           )}
@@ -412,7 +986,7 @@ export default function AdminApp() {
               onEdit={openEditor}
               onDelete={setDeletingProduct}
               onDuplicate={(product) => {
-                saveProduct({
+                void saveProduct({
                   ...product,
                   id: `product-${Date.now()}`,
                   name: `${product.name} (copia)`,
@@ -422,7 +996,7 @@ export default function AdminApp() {
                 notify(`${product.name} duplicado en el menú`);
               }}
               onToggle={(product) => {
-                toggleProductAvailability(product.id);
+                void toggleProductAvailability(product.id);
                 notify(
                   `${product.name} ${product.available ? "marcado como agotado" : "disponible de nuevo"}`,
                   "info",
@@ -430,16 +1004,26 @@ export default function AdminApp() {
               }}
             />
           )}
+          {view === "reviews" && (
+            <ReviewsAdminView
+              reviews={state.reviews}
+              onDelete={setDeletingReview}
+            />
+          )}
           {view === "team" && (
             <TeamView
               staff={state.staff}
               onToggleStatus={toggleStaffStatus}
-              onAdd={() => setTeamModalOpen(true)}
+              onEdit={(member) => {
+                setEditingTeamMember(member);
+                setTeamModalOpen(true);
+              }}
+              onRemove={setRemovingTeamMember}
             />
           )}
           {view === "reports" && (
             <ReportsView
-              orders={state.orders}
+              orders={paidOrders}
               sales={sales}
               dineInCount={dineInCount}
               deliveryCount={deliveryCount}
@@ -453,13 +1037,18 @@ export default function AdminApp() {
 
       <OrderDetailDrawer
         order={selectedOrder}
-        onClose={() => setSelectedOrder(null)}
+        onClose={() => setSelectedOrderId(null)}
         productImage={(id) => productById(id)?.image ?? ""}
+        onPay={handlePayOrder}
+        onWhatsAppConfirm={confirmWhatsApp}
         onTrack={(order) => {
-          trackOrder(order.id);
-          setSelectedOrder(null);
-          notify(`Siguiendo el pedido ${order.code}`, "info");
+          setTrackingOrderId(order.id);
+          setSelectedOrderId(order.id);
         }}
+      />
+      <AdminTrackingModal
+        order={trackingOrder}
+        onClose={() => setTrackingOrderId(null)}
       />
 
       <Modal
@@ -474,7 +1063,7 @@ export default function AdminApp() {
           </span>
           <div>
             <span className="eyebrow eyebrow--small">Sucursal activa</span>
-            <h2>{STORE.name}</h2>
+            <h2>{storeInfo.name}</h2>
           </div>
         </div>
         <div className="store-modal__rows">
@@ -482,22 +1071,26 @@ export default function AdminApp() {
             <MapPin size={16} />
             <span>
               <small>Dirección</small>
-              <strong>{STORE.address}</strong>
-              <em>{STORE.city}</em>
+              <strong>{storeInfo.address}</strong>
+              <em>{storeInfo.city}</em>
             </span>
           </div>
           <div>
             <Phone size={16} />
             <span>
               <small>Teléfono</small>
-              <strong>{STORE.phone}</strong>
+              <strong>{storeInfo.phone}</strong>
             </span>
           </div>
           <div>
             <Clock3 size={16} />
             <span>
               <small>Horario</small>
-              <strong>Lunes a domingo · {STORE.hours}</strong>
+              {parseSchedule(storeInfo.hours).map((row) => (
+                <strong key={`${row.days}-${row.hours}`}>
+                  {row.days}: {row.hours}
+                </strong>
+              ))}
             </span>
           </div>
           <div>
@@ -512,10 +1105,21 @@ export default function AdminApp() {
           <button type="button" className="btn btn--ghost" onClick={() => setStoreOpen(false)}>
             Cerrar
           </button>
+          <button
+            type="button"
+            className="btn btn--outline"
+            onClick={() => {
+              setStoreOpen(false);
+              setSettingsOpen(true);
+            }}
+          >
+            <Pencil size={15} />
+            Editar datos
+          </button>
           <a
             className="btn btn--primary"
             href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-              `${STORE.address}, ${STORE.city}`,
+              `${storeInfo.address}, ${storeInfo.city}`,
             )}`}
             target="_blank"
             rel="noreferrer"
@@ -526,15 +1130,71 @@ export default function AdminApp() {
         </div>
       </Modal>
 
-      <StaffModal
-        open={teamModalOpen}
-        onClose={() => setTeamModalOpen(false)}
-        onSave={(member) => {
-          addStaffMember(member);
-          notify(`${member.name} agregado al equipo`);
-          setTeamModalOpen(false);
+      <StoreSettingsModal
+        open={settingsOpen}
+        info={storeInfo}
+        onClose={() => setSettingsOpen(false)}
+        onSave={async (info) => {
+          try {
+            await updateStoreInfo(info);
+            notify("Datos del local actualizados");
+            setSettingsOpen(false);
+          } catch {
+            notify("No se pudieron guardar los datos del local", "error");
+          }
         }}
       />
+
+      <StaffModal
+        open={teamModalOpen}
+        member={editingTeamMember}
+        onClose={() => {
+          setTeamModalOpen(false);
+          setEditingTeamMember(null);
+        }}
+        onSave={saveTeamMember}
+      />
+
+      <Modal
+        open={Boolean(removingTeamMember)}
+        onClose={() => {
+          if (!removingTeamMemberBusy) setRemovingTeamMember(null);
+        }}
+        className="confirm-modal"
+        label="Confirmar retiro de personal"
+      >
+        {removingTeamMember && (
+          <>
+            <span className="confirm-modal__icon">
+              <Trash2 size={22} />
+            </span>
+            <h2>¿Quitar a {removingTeamMember.name} del equipo?</h2>
+            <p>
+              Se eliminará su ficha del roster y, si tiene una cuenta vinculada,
+              perderá los permisos de personal. La cuenta de acceso no se borra y
+              el historial de pedidos se conserva.
+            </p>
+            <div className="confirm-modal__actions">
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => setRemovingTeamMember(null)}
+                disabled={removingTeamMemberBusy}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="btn btn--danger"
+                onClick={() => void confirmRemoveTeamMember()}
+                disabled={removingTeamMemberBusy}
+              >
+                {removingTeamMemberBusy ? "Retirando…" : "Quitar del equipo"}
+              </button>
+            </div>
+          </>
+        )}
+      </Modal>
 
       <ProductEditor
         open={editorOpen}
@@ -544,7 +1204,7 @@ export default function AdminApp() {
           setEditingProduct(null);
         }}
         onSave={(product) => {
-          saveProduct(product);
+          void saveProduct(product);
           notify(editingProduct ? "Producto actualizado" : "Producto agregado al menú");
           setEditorOpen(false);
           setEditingProduct(null);
@@ -578,18 +1238,163 @@ export default function AdminApp() {
           </>
         )}
       </Modal>
+
+      <Modal
+        open={Boolean(deletingReview)}
+        onClose={() => setDeletingReview(null)}
+        className="confirm-modal"
+        label="Cerrar confirmación"
+      >
+        {deletingReview && (
+          <>
+            <span className="confirm-modal__icon">
+              <Trash2 size={22} />
+            </span>
+            <h2>¿Eliminar esta reseña?</h2>
+            <p>
+              La reseña de <strong>{deletingReview.name}</strong> dejará de mostrarse
+              a los clientes en el sitio.
+            </p>
+            <div className="confirm-modal__actions">
+              <button type="button" className="btn btn--ghost" onClick={() => setDeletingReview(null)}>
+                Cancelar
+              </button>
+              <button type="button" className="btn btn--danger" onClick={handleDeleteReview}>
+                Sí, eliminar
+              </button>
+            </div>
+          </>
+        )}
+      </Modal>
     </div>
+  );
+}
+
+function ReviewsAdminView({
+  reviews,
+  onDelete,
+}: {
+  reviews: Review[];
+  onDelete: (review: Review) => void;
+}) {
+  const sorted = [...reviews].sort((a, b) => b.createdAt - a.createdAt);
+  const average = reviews.length
+    ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length
+    : 0;
+  const verified = reviews.filter((review) => review.verified).length;
+  const dateFormatter = new Intl.DateTimeFormat("es-CO", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+
+  return (
+    <div className="reviews-admin">
+      <div className="team-summary reviews-admin__summary">
+        <div>
+          <span className="team-summary__icon"><MessageCircle size={19} /></span>
+          <span>
+            <small>Reseñas publicadas</small>
+            <strong>{reviews.length}</strong>
+          </span>
+        </div>
+        <div>
+          <span className="team-summary__icon team-summary__icon--orange"><Star size={19} /></span>
+          <span>
+            <small>Calificación promedio</small>
+            <strong>{average.toFixed(1)}</strong>
+          </span>
+        </div>
+        <div>
+          <span className="team-summary__icon team-summary__icon--green"><BadgeCheckIcon /></span>
+          <span>
+            <small>Clientes verificados</small>
+            <strong>{verified}</strong>
+          </span>
+        </div>
+      </div>
+
+      {sorted.length === 0 ? (
+        <div className="reviews-admin__empty">
+          <Star size={22} />
+          <strong>Aún no hay reseñas</strong>
+          <p>Cuando tus clientes publiquen una reseña, aparecerá aquí.</p>
+        </div>
+      ) : (
+        <div className="team-grid reviews-admin__grid">
+          {sorted.map((review) => (
+            <article className="team-card reviews-admin-card" key={review.id}>
+              <div className="team-card__head">
+                <Avatar name={review.name} />
+                <span>
+                  <strong>{review.name}</strong>
+                  <small>{dateFormatter.format(review.createdAt)}</small>
+                </span>
+                <span className="reviews-admin-card__rating">
+                  <Star size={12} fill="currentColor" />
+                  {review.rating}.0
+                </span>
+              </div>
+              <div className="reviews-admin-card__stars" aria-label={`${review.rating} de 5 estrellas`}>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <Star
+                    key={star}
+                    size={13}
+                    fill={review.rating >= star ? "currentColor" : "none"}
+                  />
+                ))}
+              </div>
+              <p className="reviews-admin-card__comment">“{review.comment}”</p>
+              <div className="team-card__meta reviews-admin-card__meta">
+                <span>
+                  <MessageCircle size={13} />
+                  {review.verified ? "Cliente verificado" : "Reseña de la comunidad"}
+                </span>
+                {review.orderId && (
+                  <span>
+                    <ClipboardList size={13} />
+                    Pedido asociado
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn--outline btn--sm team-card__action reviews-admin-card__delete"
+                onClick={() => onDelete(review)}
+              >
+                <Trash2 size={14} />
+                Eliminar reseña
+              </button>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BadgeCheckIcon() {
+  return (
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 2.8l2.2 1.6 2.7-.1.9 2.5 2.2 1.5-.8 2.6.8 2.6-2.2 1.5-.9 2.5-2.7-.1L12 21.2l-2.2-1.6-2.7.1-.9-2.5-2.2-1.5.8-2.6-.8-2.6 2.2-1.5.9-2.5 2.7.1L12 2.8Z"
+        fill="currentColor"
+      />
+      <path d="M8.6 12.2l2.2 2.2 4.6-4.7" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
   );
 }
 
 function TeamView({
   staff,
   onToggleStatus,
-  onAdd,
+  onEdit,
+  onRemove,
 }: {
   staff: StaffMember[];
   onToggleStatus: (id: string) => void;
-  onAdd: () => void;
+  onEdit: (member: StaffMember) => void;
+  onRemove: (member: StaffMember) => void;
 }) {
   const statusLabel: Record<StaffStatus, string> = {
     active: "En turno",
@@ -625,10 +1430,6 @@ function TeamView({
             <strong>{rating.toFixed(1)}</strong>
           </span>
         </div>
-        <button type="button" className="team-summary__add" onClick={onAdd}>
-          <Plus size={18} />
-          Agregar
-        </button>
       </div>
 
       <div className="team-grid">
@@ -648,7 +1449,7 @@ function TeamView({
             <div className="team-card__meta">
               <span>
                 <Clock3 size={13} />
-                {member.shift}
+                {staffShiftLabel(member.shift)}
               </span>
               <span>
                 <Phone size={13} />
@@ -668,6 +1469,24 @@ function TeamView({
             <button type="button" className="btn btn--outline btn--sm team-card__action" onClick={() => onToggleStatus(member.id)}>
               {member.status === "active" ? "Poner en descanso" : member.status === "break" ? "Cerrar turno" : "Iniciar turno"}
             </button>
+            <div className="team-card__admin-actions">
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                onClick={() => onEdit(member)}
+              >
+                <Pencil size={13} />
+                Editar turno
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm team-card__remove"
+                onClick={() => onRemove(member)}
+              >
+                <Trash2 size={13} />
+                Quitar
+              </button>
+            </div>
           </article>
         ))}
       </div>
@@ -712,7 +1531,8 @@ function ReportsView({
     return [...map.values()].sort((a, b) => b.quantity - a.quantity).slice(0, 6);
   }, [orders]);
 
-  const averageTicket = orders.length ? Math.round(sales / orders.length) : 0;
+  const paidCount = orders.filter((order) => Boolean(order.paidAt)).length;
+  const averageTicket = paidCount ? Math.round(sales / paidCount) : 0;
   const maxQuantity = Math.max(1, ...topProducts.map((product) => product.quantity));
   const dineInShare = orders.length ? Math.round((dineInCount / orders.length) * 100) : 0;
 
@@ -729,15 +1549,15 @@ function ReportsView({
       <div className="report-kpis">
         <article className="report-kpi report-kpi--red">
           <span className="report-kpi__icon"><Wallet size={19} /></span>
-          <small>Ventas registradas</small>
+          <small>Ventas cobradas</small>
           <strong>{money(sales)}</strong>
-          <span className="report-kpi__hint">Todos los pedidos del prototipo</span>
+          <span className="report-kpi__hint">Pedidos pagados y entregados</span>
         </article>
         <article className="report-kpi report-kpi--orange">
           <span className="report-kpi__icon"><ClipboardList size={19} /></span>
           <small>Ticket promedio</small>
           <strong>{money(averageTicket)}</strong>
-          <span className="report-kpi__hint">{orders.length} pedidos analizados</span>
+          <span className="report-kpi__hint">{orders.length} pedidos pagados analizados</span>
         </article>
         <article className="report-kpi report-kpi--green">
           <span className="report-kpi__icon"><UtensilsCrossed size={19} /></span>
@@ -806,7 +1626,7 @@ function ReportsView({
           </div>
           <div className="report-card__note">
             <InfoIcon />
-            Los pedidos en mesa se marcan como servidos y no generan cobro de domicilio.
+            Solo se incluyen pedidos con pago registrado en caja, mesa o domicilio.
           </div>
         </section>
 
@@ -855,53 +1675,331 @@ function InfoIcon() {
   );
 }
 
-function StaffModal({
+function StoreSettingsModal({
   open,
+  info,
   onClose,
   onSave,
 }: {
   open: boolean;
+  info: { name: string; address: string; city: string; phone: string; hours: string };
   onClose: () => void;
-  onSave: (member: StaffMember) => void;
+  onSave: (info: {
+    name: string;
+    address: string;
+    city: string;
+    phone: string;
+    hours: string;
+  }) => Promise<void>;
 }) {
-  const [name, setName] = useState("");
-  const [role, setRole] = useState<StaffMember["role"]>("Mesero");
-  const [phone, setPhone] = useState("");
-  const [shift, setShift] = useState("12:00 p.m. – 8:00 p.m.");
+  const [name, setName] = useState(info.name);
+  const [address, setAddress] = useState(info.address);
+  const [phone, setPhone] = useState(info.phone);
+  const [schedules, setSchedules] = useState(() => parseSchedule(info.hours));
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      setName("");
-      setRole("Mesero");
-      setPhone("");
-      setShift("12:00 p.m. – 8:00 p.m.");
-    }
-  }, [open]);
+    if (!open) return;
+    setName(info.name);
+    setAddress(info.address);
+    setPhone(info.phone);
+    setSchedules(parseSchedule(info.hours));
+  }, [open, info]);
 
-  const submit = (event: FormEvent) => {
+  const updateSchedule = (
+    index: number,
+    patch: Partial<{ days: string; hours: string }>,
+  ) => {
+    setSchedules((current) =>
+      current.map((row, rowIndex) =>
+        rowIndex === index ? { ...row, ...patch } : row,
+      ),
+    );
+  };
+
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (name.trim().length < 3) return;
-    onSave({
-      id: `staff-${Date.now()}`,
-      name: name.trim(),
-      role,
-      phone: phone.trim() || "300 000 0000",
-      shift,
-      status: "active",
-      deliveries: 0,
-      rating: 5,
-    });
+    const cleanSchedules = schedules
+      .map((row) => ({ days: row.days.trim(), hours: row.hours.trim() }))
+      .filter((row) => row.hours.length > 0);
+    if (
+      name.trim().length < 2 ||
+      address.trim().length < 5 ||
+      cleanSchedules.length === 0
+    ) {
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSave({
+        name: name.trim(),
+        address: address.trim(),
+        city: info.city,
+        phone: phone.trim(),
+        hours: cleanSchedules
+          .map((row) => `${row.days || "Lunes a domingo"}||${row.hours}`)
+          .join("\n"),
+      });
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <Modal open={open} onClose={onClose} className="staff-modal" label="Agregar integrante del equipo">
+    <Modal open={open} onClose={onClose} className="staff-modal" label="Editar datos del local">
+      <form onSubmit={submit}>
+        <div className="staff-modal__head">
+          <span className="confirm-modal__icon">
+            <Store size={22} />
+          </span>
+          <h2>Datos del local</h2>
+          <p>
+            Nombre, dirección y horario que se muestran en la app y en los
+            comprobantes.
+          </p>
+        </div>
+        <label className="form-field">
+          <span>Nombre del local</span>
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="DomiTacos Zipaquirá"
+            required
+            minLength={2}
+          />
+        </label>
+        <label className="form-field">
+          <span>Dirección</span>
+          <input
+            value={address}
+            onChange={(event) => setAddress(event.target.value)}
+            placeholder="Calle 4 # 6-12, Centro"
+            required
+            minLength={5}
+          />
+        </label>
+        <div className="form-row">
+          <label className="form-field">
+            <span>Teléfono</span>
+            <input
+              value={phone}
+              onChange={(event) => setPhone(event.target.value)}
+              placeholder="310 555 2214"
+              inputMode="tel"
+            />
+          </label>
+        </div>
+
+        <div className="store-schedule">
+          <div className="store-schedule__head">
+            <span>Horarios de atención</span>
+            <button
+              type="button"
+              className="store-schedule__add"
+              onClick={() =>
+                setSchedules((current) => [
+                  ...current,
+                  { days: "", hours: "" },
+                ])
+              }
+            >
+              <Plus size={13} /> Agregar franja
+            </button>
+          </div>
+          {schedules.map((row, index) => (
+            <div className="store-schedule__row" key={index}>
+              <label className="form-field">
+                <span>Días</span>
+                <input
+                  value={row.days}
+                  onChange={(event) =>
+                    updateSchedule(index, { days: event.target.value })
+                  }
+                  placeholder="Ej. Lunes a jueves"
+                />
+              </label>
+              <label className="form-field">
+                <span>Horario</span>
+                <input
+                  value={row.hours}
+                  onChange={(event) =>
+                    updateSchedule(index, { hours: event.target.value })
+                  }
+                  placeholder="Ej. 12:00 p.m. – 10:00 p.m."
+                  required={index === 0}
+                />
+              </label>
+              <button
+                type="button"
+                className="icon-button icon-button--soft store-schedule__remove"
+                aria-label="Quitar franja"
+                onClick={() =>
+                  setSchedules((current) =>
+                    current.length > 1
+                      ? current.filter((_, rowIndex) => rowIndex !== index)
+                      : current,
+                  )
+                }
+                disabled={schedules.length === 1}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          ))}
+          <small className="store-schedule__hint">
+            Puedes agregar varias franjas: por ejemplo, lunes a jueves y viernes
+            a domingo con horarios diferentes.
+          </small>
+        </div>
+        <div className="staff-modal__actions">
+          <button type="button" className="btn btn--ghost" onClick={onClose}>
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            className="btn btn--primary"
+            disabled={
+              saving ||
+              name.trim().length < 2 ||
+              address.trim().length < 5 ||
+              !schedules.some((row) => row.hours.trim().length > 0)
+            }
+          >
+            {saving ? "Guardando…" : "Guardar cambios"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function StaffModal({
+  open,
+  member,
+  onClose,
+  onSave,
+}: {
+  open: boolean;
+  member: StaffMember | null;
+  onClose: () => void;
+  onSave: (member: StaffMember) => Promise<void>;
+}) {
+  const { state, fetchStaffAccountProfiles } = useApp();
+  const [name, setName] = useState(member?.name ?? "");
+  const [role, setRole] = useState<StaffMember["role"]>(
+    member?.role ?? "Mesero",
+  );
+  const [phone, setPhone] = useState(member?.phone ?? "");
+  const [shift, setShift] = useState(
+    member?.shift ?? "12:00 p.m. – 8:00 p.m.",
+  );
+  const [status, setStatus] = useState<StaffStatus>(
+    member?.status ?? "active",
+  );
+  const [profileId, setProfileId] = useState(member?.profileId ?? "");
+  const [staffProfiles, setStaffProfiles] = useState<StaffAccountProfile[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setName(member?.name ?? "");
+    setRole(member?.role ?? "Mesero");
+    setPhone(member?.phone ?? "");
+    setShift(member?.shift ?? "12:00 p.m. – 8:00 p.m.");
+    setStatus(member?.status ?? "active");
+    setProfileId(member?.profileId ?? "");
+    setBusy(false);
+    setError("");
+  }, [open, member]);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setProfilesLoading(true);
+    void fetchStaffAccountProfiles()
+      .then((profiles) => {
+        if (active) setStaffProfiles(profiles);
+      })
+      .catch(() => {
+        if (active) setStaffProfiles([]);
+      })
+      .finally(() => {
+        if (active) setProfilesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, fetchStaffAccountProfiles]);
+
+  const appRole = appRoleForStaffRole(role);
+  const assignedProfileIds = new Set(
+    state.staff
+      .filter((staffMember) => staffMember.id !== member?.id)
+      .map((staffMember) => staffMember.profileId)
+      .filter((id): id is string => Boolean(id)),
+  );
+  const linkedProfile =
+    staffProfiles.find((profile) => profile.id === profileId) ?? null;
+  const profileOptions = staffProfiles.filter(
+    (profile) =>
+      profile.role === appRole &&
+      (!assignedProfileIds.has(profile.id) || profile.id === member?.profileId),
+  );
+  if (
+    linkedProfile &&
+    !profileOptions.some((profile) => profile.id === linkedProfile.id)
+  ) {
+    profileOptions.unshift(linkedProfile);
+  }
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || name.trim().length < 3) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSave({
+        id: member?.id ?? `staff-${Date.now()}`,
+        profileId: profileId || undefined,
+        name: name.trim(),
+        role,
+        phone: phone.trim() || "300 000 0000",
+        shift: shift.trim(),
+        status,
+        deliveries: member?.deliveries ?? 0,
+        rating: member?.rating ?? 5,
+      });
+    } catch (saveError) {
+      setError(
+        saveError instanceof Error
+          ? saveError.message
+          : "No se pudo guardar la ficha del equipo.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      className="staff-modal"
+      label={member ? "Editar ficha del equipo" : "Agregar integrante del equipo"}
+    >
       <form onSubmit={submit}>
         <div className="staff-modal__head">
           <span className="confirm-modal__icon">
             <Users size={22} />
           </span>
-          <h2>Agregar al equipo</h2>
-          <p>Registra a la persona y su turno para tener el local bajo control.</p>
+          <h2>{member ? "Editar ficha del equipo" : "Agregar al equipo"}</h2>
+          <p>
+            {member
+              ? "Actualiza el horario, estado y cuenta vinculada. Para cambiar el rol de acceso, usa la administración de usuarios."
+              : "Registra a la persona y su turno. Esta ficha no crea credenciales; vincula la cuenta de Supabase para habilitar el check-in automático del Mesero."}
+          </p>
         </div>
         <label className="form-field">
           <span>Nombre completo</span>
@@ -910,7 +2008,14 @@ function StaffModal({
         <div className="form-row">
           <label className="form-field">
             <span>Rol</span>
-            <select value={role} onChange={(event) => setRole(event.target.value as StaffMember["role"])}>
+            <select
+              value={role}
+              disabled={Boolean(member)}
+              onChange={(event) => {
+                setRole(event.target.value as StaffMember["role"]);
+                setProfileId("");
+              }}
+            >
               {["Administradora", "Taquero", "Cocina", "Mesero", "Domiciliario"].map((item) => (
                 <option key={item} value={item}>{item}</option>
               ))}
@@ -922,14 +2027,69 @@ function StaffModal({
           </label>
         </div>
         <label className="form-field">
-          <span>Turno</span>
-          <input value={shift} onChange={(event) => setShift(event.target.value)} placeholder="12:00 p.m. – 8:00 p.m." />
+          <span>Cuenta de acceso Supabase</span>
+          <select
+            value={profileId}
+            onChange={(event) => setProfileId(event.target.value)}
+            disabled={profilesLoading}
+          >
+            <option value="">
+              {profilesLoading ? "Cargando cuentas…" : "Sin vincular"}
+            </option>
+            {profileOptions.map((profile) => (
+              <option key={profile.id} value={profile.id}>
+                {profile.fullName} · {profile.role}
+              </option>
+            ))}
+          </select>
+          <small>
+            {role === "Mesero"
+              ? "Vincular la cuenta permite activar el turno al iniciar sesión."
+              : "Vincula la cuenta de Supabase que corresponde a esta ficha."}
+          </small>
         </label>
+        <label className="form-field">
+          <span>Horario asignado</span>
+          <input
+            value={shift}
+            onChange={(event) => setShift(event.target.value)}
+            placeholder="12:00 p.m. – 8:00 p.m."
+          />
+        </label>
+        {member && (
+          <label className="form-field">
+            <span>Estado del turno</span>
+            <select
+              value={status}
+              onChange={(event) => setStatus(event.target.value as StaffStatus)}
+            >
+              <option value="active">En turno</option>
+              <option value="break">En descanso</option>
+              <option value="off">Fuera de turno</option>
+            </select>
+          </label>
+        )}
+        {error && <p className="auth-error" role="alert">{error}</p>}
         <div className="staff-modal__actions">
-          <button type="button" className="btn btn--ghost" onClick={onClose}>Cancelar</button>
-          <button type="submit" className="btn btn--primary" disabled={name.trim().length < 3}>
-            <Plus size={15} />
-            Agregar al equipo
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={onClose}
+            disabled={busy}
+          >
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            className="btn btn--primary"
+            disabled={name.trim().length < 3 || busy}
+          >
+            {member ? <Pencil size={15} /> : <Plus size={15} />}
+            {busy
+              ? "Guardando…"
+              : member
+                ? "Guardar cambios"
+                : "Agregar al equipo"}
           </button>
         </div>
       </form>
@@ -1069,7 +2229,7 @@ function TableBillCard({
   onPay: (tableNumber: number, method: PaymentMethod) => void;
   onReopen?: (tableNumber: number) => void;
 }) {
-  const [method, setMethod] = useState<PaymentMethod>("card");
+  const [method, setMethod] = useState<PaymentMethod>("cash");
   const paid = group.bill.allPaid;
   const partial = group.bill.partiallyPaid;
 
@@ -1116,7 +2276,11 @@ function TableBillCard({
               <strong>{order.customerName}</strong>
               <small>{orderItemsCount(order)} ítems · {formatClock(order.createdAt)}</small>
             </span>
-            <StatusBadge status={order.status} serviceType="dine_in" />
+            <StatusBadge
+              status={order.status}
+              serviceType="dine_in"
+              label={adminStatusLabel(order)}
+            />
             <span className="pay-order__total">{money(order.total)}</span>
             <span className={`pay-order__paid ${order.paidAt ? "is-paid" : ""}`}>
               {order.paidAt ? <Check size={12} /> : <Wallet size={12} />}
@@ -1129,22 +2293,17 @@ function TableBillCard({
       {!paid ? (
         <div className="pay-table__actions">
           <div className="pay-methods" role="group" aria-label="Método de pago">
-            <button
-              type="button"
-              className={method === "cash" ? "is-active" : ""}
-              onClick={() => setMethod("cash")}
-            >
-              <Banknote size={14} />
-              Efectivo
-            </button>
-            <button
-              type="button"
-              className={method === "card" ? "is-active" : ""}
-              onClick={() => setMethod("card")}
-            >
-              <CreditCard size={14} />
-              Tarjeta
-            </button>
+            {PAYMENT_METHODS.map((option) => (
+              <button
+                key={option}
+                type="button"
+                className={method === option ? "is-active" : ""}
+                onClick={() => setMethod(option)}
+              >
+                {option === "cash" ? <Banknote size={14} /> : <Smartphone size={14} />}
+                {PAYMENT_LABELS[option]}
+              </button>
+            ))}
           </div>
           <button
             type="button"
@@ -1159,7 +2318,7 @@ function TableBillCard({
         <div className="pay-table__done">
           <span>
             <Check size={14} />
-            {PAYMENT_LABELS[group.bill.paidMethod ?? "card"]}
+            {PAYMENT_LABELS[group.bill.paidMethod ?? "cash"]}
             {group.bill.lastPaidAt ? ` · ${formatClock(group.bill.lastPaidAt)}` : ""}
           </span>
           {onReopen && (
@@ -1174,27 +2333,49 @@ function TableBillCard({
 }
 
 function Overview({
-  sales,
+  salesToday,
+  salesWeek,
+  salesMonth,
+  pendingTotal,
   ordersCount,
+  paidTodayCount,
   avgTicket,
+  averageMinutes,
   activeOrders,
   completedOrders,
   onOrder,
   onShowOrders,
+  onShowProducts,
 }: {
-  sales: number;
+  salesToday: number;
+  salesWeek: number;
+  salesMonth: number;
+  pendingTotal: number;
   ordersCount: number;
+  paidTodayCount: number;
   avgTicket: number;
+  averageMinutes: number;
   activeOrders: Order[];
   completedOrders: Order[];
   onOrder: (order: Order) => void;
   onShowOrders: () => void;
+  onShowProducts: () => void;
 }) {
   const { state } = useApp();
-  const [period, setPeriod] = useState<"today" | "week" | "month">("today");
+  const [period, setPeriod] = useState<ChartPeriod>("today");
+  const paidOrders = useMemo(
+    () => state.orders.filter((order) => Boolean(order.paidAt)),
+    [state.orders],
+  );
+  const chart = useMemo(() => buildPeriodChart(state.orders, period), [state.orders, period]);
+  const todayChart = useMemo(() => buildPeriodChart(state.orders, "today"), [state.orders]);
+  const todayGrowth = todayChart.growth;
+  const todayPositive = todayGrowth === null || todayGrowth >= 0;
+  const todayTrendLabel = formatGrowth(todayGrowth);
+  const chartGrowthPositive = chart.growth === null || chart.growth >= 0;
   const popular = useMemo(() => {
     const map = new Map<string, { quantity: number; revenue: number; name: string; image: string }>();
-    state.orders.forEach((order) => {
+    paidOrders.forEach((order) => {
       order.items.forEach((item) => {
         const current = map.get(item.productId) ?? {
           quantity: 0,
@@ -1208,54 +2389,51 @@ function Overview({
       });
     });
     return Array.from(map.values()).sort((a, b) => b.quantity - a.quantity).slice(0, 5);
-  }, [state.orders]);
+  }, [paidOrders]);
 
-  const statusCounts = statusOrder.map((status) => ({
-    status,
-    count: state.orders.filter((order) => order.status === status).length,
-  }));
+  const statusCounts = adminStatusOrder
+    .filter((status) => status !== "delivered")
+    .map((status) => ({
+      status,
+      count: state.orders.filter((order) => adminStatusKey(order) === status).length,
+    }));
+
+  const kitchenStaff = state.staff.find(
+    (member) => member.role === "Taquero" || member.role === "Cocina",
+  );
 
   return (
     <div className="admin-overview">
       <div className="kpi-grid">
         <KpiCard
           label="Ventas de hoy"
-          value={money(sales)}
-          trend="+18,2%"
-          positive
-          caption="vs. ayer"
+          value={money(todayChart.total)}
+          trend={todayTrendLabel}
+          positive={todayPositive}
+          caption={`${paidTodayCount} ${paidTodayCount === 1 ? "cobro registrado" : "cobros registrados"} hoy`}
           icon={<Wallet size={19} />}
-          data={[22, 26, 21, 33, 30, 38, 35, 46, 42, 55, 51, 63]}
+          data={todayChart.primary}
           tone="red"
         />
         <KpiCard
           label="Pedidos"
           value={String(ordersCount)}
-          trend="+9,4%"
-          positive
-          caption="vs. ayer"
+          caption="Pedidos con pago registrado"
           icon={<ShoppingBag size={19} />}
-          data={[4, 7, 5, 8, 6, 9, 7, 11, 9, 12, 10, 14]}
           tone="orange"
         />
         <KpiCard
           label="Ticket promedio"
           value={money(avgTicket)}
-          trend="+5,1%"
-          positive
-          caption="vs. ayer"
+          caption="Sobre pedidos cobrados"
           icon={<CircleDollarSign size={19} />}
-          data={[30, 31, 32, 34, 33, 36, 35, 37, 39, 38, 41, 42]}
           tone="green"
         />
         <KpiCard
           label="Tiempo promedio"
-          value="34 min"
-          trend="−8,2%"
-          positive
-          caption="más rápido"
+          value={averageMinutes > 0 ? `${averageMinutes} min` : "Sin datos"}
+          caption="Pedidos completados hoy"
           icon={<Timer size={19} />}
-          data={[42, 41, 43, 39, 40, 37, 38, 35, 36, 34, 35, 33]}
           tone="blue"
         />
       </div>
@@ -1282,22 +2460,22 @@ function Overview({
           </div>
           <div className="chart-summary">
             <div>
-              <strong>{money(sales)}</strong>
-              <span className="trend trend--positive">
-                <TrendingUp size={14} /> +18,2%
+              <strong>{money(chart.total)}</strong>
+              <span className={`trend ${chartGrowthPositive ? "trend--positive" : "trend--negative"}`}>
+                {chartGrowthPositive ? <TrendingUp size={14} /> : <TrendingDown size={14} />}
+                {formatGrowth(chart.growth)}
               </span>
             </div>
             <span>
-              <i className="legend-dot legend-dot--primary" /> Período actual
-              <i className="legend-dot legend-dot--muted" /> Período anterior
+              <i className="legend-dot legend-dot--primary" /> Pagos registrados
             </span>
           </div>
-          <SalesChart period={period} />
+          <SalesChart chart={chart} period={period} />
           <div className="chart-footer">
             <span>
-              <Clock3 size={13} /> Actualizado hace 2 min
+              <Clock3 size={13} /> Actualizado {formatClock(Date.now())}
             </span>
-            <span>Meta diaria: <strong>82%</strong></span>
+            <span>Por cobrar: <strong>{money(pendingTotal)}</strong></span>
           </div>
         </section>
 
@@ -1307,7 +2485,7 @@ function Overview({
               <span className="panel__eyebrow">Lo que más sale</span>
               <h2>Productos populares</h2>
             </div>
-            <button type="button" className="panel__link" onClick={onShowOrders}>
+            <button type="button" className="panel__link" onClick={onShowProducts}>
               Ver menú <ChevronRight size={14} />
             </button>
           </div>
@@ -1332,7 +2510,7 @@ function Overview({
           </div>
           <div className="popular-panel__foot">
             <span>
-              <Flame size={14} /> Top 5 del día
+              <Flame size={14} /> Top 5 de ventas
             </span>
             <span>{popular.reduce((sum, item) => sum + item.quantity, 0)} unidades</span>
           </div>
@@ -1376,7 +2554,7 @@ function Overview({
                 </span>
                 <span>{formatClock(order.createdAt)}</span>
                 <span className="recent-row__total">{money(order.total)}</span>
-                <StatusBadge status={order.status} />
+                <StatusBadge status={order.status} label={adminStatusLabel(order)} />
                 <ChevronRight size={15} />
               </button>
             ))}
@@ -1394,21 +2572,17 @@ function Overview({
             </span>
           </div>
           <div className="live-stats">
-            {statusCounts
-              .filter((item) => item.status !== "delivered")
-              .map((item) => (
-                <button type="button" key={item.status} onClick={onShowOrders}>
-                  <span className={`live-stat__dot live-stat__dot--${item.status}`} />
-                  <strong>{item.count}</strong>
-                  <small>
-                    {item.status === "pending" && "Pendientes"}
-                    {item.status === "preparing" && "En cocina"}
-                    {item.status === "ready" && "Listos"}
-                    {item.status === "picked_up" && "Recogidos"}
-                    {item.status === "on_the_way" && "En camino"}
-                  </small>
-                </button>
-              ))}
+            {statusCounts.map((item) => (
+              <button type="button" key={item.status} onClick={onShowOrders}>
+                <span className={`live-stat__dot live-stat__dot--${item.status}`} />
+                <strong>{item.count}</strong>
+                <small>
+                  {item.status === "preparing" && "En preparación"}
+                  {item.status === "ready" && "Preparados"}
+                  {item.status === "on_the_way" && "En camino"}
+                </small>
+              </button>
+            ))}
           </div>
           <div className="live-progress">
             <div>
@@ -1427,11 +2601,15 @@ function Overview({
             </span>
             <div>
               <small>Taquero en turno</small>
-              <strong>Beto Domínguez</strong>
+              <strong>{kitchenStaff?.name ?? "Sin taquero en turno"}</strong>
             </div>
-            <span className="live-kitchen__status">
+            <span className={`live-kitchen__status ${kitchenStaff?.status === "active" ? "" : "is-off"}`}>
               <span className="live-dot" />
-              Activo
+              {kitchenStaff?.status === "active"
+                ? "Activo"
+                : kitchenStaff?.status === "break"
+                  ? "En descanso"
+                  : "Fuera de turno"}
             </span>
           </div>
           <div className="live-actions">
@@ -1458,26 +2636,30 @@ function KpiCard({
 }: {
   label: string;
   value: string;
-  trend: string;
-  positive: boolean;
+  trend?: string;
+  positive?: boolean;
   caption: string;
   icon: ReactNode;
-  data: number[];
+  data?: number[];
   tone: "red" | "orange" | "green" | "blue";
 }) {
   return (
     <div className={`kpi-card kpi-card--${tone}`}>
       <div className="kpi-card__head">
         <span className="kpi-card__icon">{icon}</span>
-        <span className={`trend ${positive ? "trend--positive" : "trend--negative"}`}>
-          {positive ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
-          {trend}
-        </span>
+        {trend ? (
+          <span
+            className={`trend ${positive ? "trend--positive" : "trend--negative"}`}
+          >
+            {positive ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
+            {trend}
+          </span>
+        ) : null}
       </div>
       <span className="kpi-card__label">{label}</span>
       <div className="kpi-card__value-row">
         <strong>{value}</strong>
-        <Sparkline data={data} tone={tone} />
+        {data && data.length > 1 ? <Sparkline data={data} tone={tone} /> : null}
       </div>
       <small className="kpi-card__caption">{caption}</small>
     </div>
@@ -1502,38 +2684,16 @@ function Sparkline({ data, tone }: { data: number[]; tone: string }) {
   );
 }
 
-const chartSets = {
-  today: {
-    primary: [18, 30, 26, 44, 38, 55, 49, 67, 61, 78, 72, 92],
-    secondary: [12, 22, 20, 29, 26, 37, 35, 47, 44, 51, 53, 62],
-    labels: ["9am", "10am", "11am", "12pm", "1pm", "2pm", "3pm", "4pm", "5pm", "6pm", "7pm", "8pm"],
-    total: "$1.248.900",
-    growth: "+18,2%",
-  },
-  week: {
-    primary: [42, 56, 48, 70, 63, 84, 91],
-    secondary: [34, 40, 39, 53, 51, 66, 71],
-    labels: ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"],
-    total: "$7.842.600",
-    growth: "+22,6%",
-  },
-  month: {
-    primary: [180, 205, 192, 240, 228, 276, 264, 309, 290, 334, 318, 360],
-    secondary: [150, 169, 166, 194, 190, 220, 214, 246, 238, 268, 259, 288],
-    labels: ["1", "4", "7", "10", "13", "16", "19", "22", "25", "27", "29", "30"],
-    total: "$31.480.200",
-    growth: "+27,4%",
-  },
-};
-
-function SalesChart({ period }: { period: "today" | "week" | "month" }) {
-  const chart = chartSets[period];
+function SalesChart({ period, chart }: { period: ChartPeriod; chart: ChartData }) {
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  useEffect(() => setActiveIndex(null), [period]);
   const width = 760;
   const height = 250;
   const padX = 20;
   const padY = 24;
   const all = [...chart.primary, ...chart.secondary];
-  const max = Math.max(...all) * 1.12;
+  const rawMax = Math.max(...all, 0);
+  const max = rawMax > 0 ? rawMax * 1.12 : 1000;
   const toPoint = (value: number, index: number, length: number) => {
     const x = padX + (index / (length - 1)) * (width - padX * 2);
     const y = height - padY - (value / max) * (height - padY * 2);
@@ -1557,19 +2717,36 @@ function SalesChart({ period }: { period: "today" | "week" | "month" }) {
   const primaryLine = makeSmooth(primaryPoints);
   const area = `${primaryLine} L ${primaryPoints[primaryPoints.length - 1][0]} ${height - padY} L ${primaryPoints[0][0]} ${height - padY} Z`;
   const gridLines = [0.2, 0.4, 0.6, 0.8];
+  const tooltipWidth = 164;
+  const tooltipHeight = 58;
+  const activePoint =
+    activeIndex === null ? null : primaryPoints[activeIndex];
+  const tooltipX =
+    activePoint === null
+      ? 0
+      : Math.max(
+          padX,
+          Math.min(activePoint[0] - tooltipWidth / 2, width - padX - tooltipWidth),
+        );
+  const tooltipY =
+    activePoint === null
+      ? 0
+      : activePoint[1] > padY + tooltipHeight + 12
+        ? activePoint[1] - tooltipHeight - 12
+        : activePoint[1] + 14;
 
   return (
     <div className="sales-chart">
       <div className="sales-chart__y">
         {[100, 75, 50, 25, 0].map((value) => (
-          <span key={value}>{Math.round((max * value) / 100)}k</span>
+          <span key={value}>{compactMoney((max * value) / 100)}</span>
         ))}
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Gráfico de ventas ${period}`}>
+      <svg viewBox={`0 0 ${width} ${height}`} role="group" aria-label={`Gráfico de ventas ${period}`}>
         <defs>
           <linearGradient id={`area-${period}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#A63D32" stopOpacity="0.2" />
-            <stop offset="100%" stopColor="#A63D32" stopOpacity="0" />
+            <stop offset="0%" stopColor="#2F5D7C" stopOpacity="0.2" />
+            <stop offset="100%" stopColor="#2F5D7C" stopOpacity="0" />
           </linearGradient>
         </defs>
         {gridLines.map((line) => {
@@ -1598,7 +2775,7 @@ function SalesChart({ period }: { period: "today" | "week" | "month" }) {
         <path
           d={primaryLine}
           fill="none"
-          stroke="#A63D32"
+          stroke="#2F5D7C"
           strokeWidth="3"
           strokeLinecap="round"
         />
@@ -1608,12 +2785,64 @@ function SalesChart({ period }: { period: "today" | "week" | "month" }) {
             cx={x}
             cy={y}
             r={index === primaryPoints.length - 1 ? 4.5 : 2.5}
-            fill={index === primaryPoints.length - 1 ? "#A63D32" : "#fff8ef"}
-            stroke="#A63D32"
+            fill={index === primaryPoints.length - 1 ? "#2F5D7C" : "#fff8ef"}
+            stroke="#2F5D7C"
             strokeWidth={index === primaryPoints.length - 1 ? 3 : 2}
             className={index === primaryPoints.length - 1 ? "chart-point chart-point--last" : "chart-point"}
           />
         ))}
+        {chart.labels.map((label, index) => {
+          const [x, y] = primaryPoints[index];
+          const targetWidth = Math.max(
+            28,
+            ((width - padX * 2) / chart.labels.length) * 0.72,
+          );
+          return (
+            <rect
+              key={`hover-${label}-${index}`}
+              className="chart-hover-target"
+              x={x - targetWidth / 2}
+              y={padY}
+              width={targetWidth}
+              height={height - padY * 2}
+              role="button"
+              tabIndex={0}
+              aria-label={`${label}: período actual ${money(chart.primary[index])}, período anterior ${money(chart.secondary[index])}`}
+              onPointerEnter={() => setActiveIndex(index)}
+              onPointerLeave={(event) => {
+                if (event.pointerType === "mouse") setActiveIndex(null);
+              }}
+              onFocus={() => setActiveIndex(index)}
+              onBlur={() => setActiveIndex(null)}
+              onClick={() => setActiveIndex(index)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setActiveIndex(index);
+                }
+              }}
+            />
+          );
+        })}
+        {activeIndex !== null && activePoint && (
+          <g
+            className="sales-chart__tooltip"
+            transform={`translate(${tooltipX} ${tooltipY})`}
+            aria-hidden="true"
+            pointerEvents="none"
+          >
+            <rect width={tooltipWidth} height={tooltipHeight} rx="8" />
+            <text x="11" y="17" className="sales-chart__tooltip-label">
+              {chart.labels[activeIndex]}
+            </text>
+            <text x="11" y="34">
+              Actual · {money(chart.primary[activeIndex])}
+            </text>
+            <text x="11" y="49">
+              Anterior · {money(chart.secondary[activeIndex])}
+            </text>
+          </g>
+        )}
       </svg>
       <div className="sales-chart__x">
         {chart.labels.map((label) => (
@@ -1635,7 +2864,7 @@ function OrdersView({
 }) {
   const [filter, setFilter] = useState<"all" | "active" | "completed">("all");
   const [query, setQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<OrderStatus | "all">("all");
+  const [statusFilter, setStatusFilter] = useState<AdminStatusKey | "all">("all");
   const [showFilters, setShowFilters] = useState(false);
 
   const filtered = orders.filter((order) => {
@@ -1643,7 +2872,8 @@ function OrdersView({
       filter === "all" ||
       (filter === "active" && order.status !== "delivered") ||
       (filter === "completed" && order.status === "delivered");
-    const statusMatch = statusFilter === "all" || order.status === statusFilter;
+    const statusMatch =
+      statusFilter === "all" || adminStatusKey(order) === statusFilter;
     const queryMatch =
       !query.trim() ||
       `${order.code} ${order.customerName} ${orderLocation(order)} ${order.tableNumber ?? ""}`
@@ -1716,16 +2946,15 @@ function OrdersView({
                   Todos los estados
                   {statusFilter === "all" && <Check size={13} />}
                 </button>
-                {statusOrder.map((status) => (
+                {adminStatusOrder.map((status) => (
                   <button
                     type="button"
                     key={status}
                     className={statusFilter === status ? "is-active" : ""}
                     onClick={() => setStatusFilter(status)}
                   >
-                    {status === "pending" && "Recibido"}
-                    {status === "ready" && "Listo"}
-                    {status === "picked_up" && "Recogido"}
+                    {status === "preparing" && "En preparación"}
+                    {status === "ready" && "Preparado"}
                     {status === "on_the_way" && "En camino"}
                     {status === "delivered" && "Entregado"}
                     {statusFilter === status && <Check size={13} />}
@@ -1776,7 +3005,11 @@ function OrdersView({
             <span>{formatClock(order.createdAt)}</span>
             <span>{orderItemsCount(order)}</span>
             <span className="order-row__total">{money(order.total)}</span>
-            <StatusBadge status={order.status} serviceType={order.serviceType} />
+            <StatusBadge
+              status={order.status}
+              serviceType={order.serviceType}
+              label={adminStatusLabel(order)}
+            />
             <span className="order-row__arrow">
               <ChevronRight size={16} />
             </span>
@@ -1978,21 +3211,143 @@ function AdminMobileNav({
   );
 }
 
+function AdminTrackingModal({
+  order,
+  onClose,
+}: {
+  order: Order | null;
+  onClose: () => void;
+}) {
+  if (!order) return null;
+
+  const currentStep = adminStatusStep(order);
+  const steps = [
+    { label: "En preparación", icon: <ChefHat size={17} /> },
+    { label: "Preparado", icon: <Check size={17} /> },
+    { label: "En camino", icon: <Bike size={17} /> },
+    {
+      label: order.serviceType === "dine_in" ? "Servido" : "Entregado",
+      icon: <Check size={17} />,
+    },
+  ];
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      position="right"
+      className="admin-tracking-modal"
+      label={`Seguimiento del pedido ${order.code}`}
+    >
+      <div className="order-drawer__head">
+        <div>
+          <span className="eyebrow eyebrow--small">Seguimiento</span>
+          <h2>{order.code}</h2>
+          <span>{order.customerName}</span>
+        </div>
+        <button
+          type="button"
+          className="icon-button"
+          onClick={onClose}
+          aria-label="Cerrar seguimiento"
+        >
+          <X size={19} />
+        </button>
+      </div>
+
+      <div className="admin-tracking-modal__summary">
+        <StatusBadge
+          status={order.status}
+          serviceType={order.serviceType}
+          label={adminStatusLabel(order)}
+        />
+        <strong>{money(order.total)}</strong>
+      </div>
+
+      <ol className="admin-tracking-modal__steps">
+        {steps.map((step, index) => (
+          <li
+            key={step.label}
+            className={index <= currentStep ? "is-done" : ""}
+          >
+            <span>{step.icon}</span>
+            <strong>{step.label}</strong>
+          </li>
+        ))}
+      </ol>
+
+      <div className="admin-tracking-modal__details">
+        <span>Cliente</span>
+        <strong>{order.customerName}</strong>
+        <span>{order.serviceType === "dine_in" ? "Mesa" : "Dirección"}</span>
+        <strong>
+          {order.serviceType === "dine_in"
+            ? `${order.tableNumber} · ${order.tableZone}`
+            : order.address}
+        </strong>
+      </div>
+
+      <button type="button" className="btn btn--outline btn--full" onClick={onClose}>
+        Volver al pedido
+      </button>
+    </Modal>
+  );
+}
+
 function OrderDetailDrawer({
   order,
   onClose,
   productImage,
+  onPay,
+  onWhatsAppConfirm,
   onTrack,
 }: {
   order: Order | null;
   onClose: () => void;
   productImage: (id: string) => string;
+  onPay: (order: Order, method: PaymentMethod) => void;
+  onWhatsAppConfirm: (orderId: string) => Promise<void>;
   onTrack: (order: Order) => void;
 }) {
+  const { storeInfo, state, staffSession, canConfirmOrderWhatsApp } = useApp();
   const { notify } = useToast();
+  const [method, setMethod] = useState<PaymentMethod>("cash");
+  const [confirmingWhatsApp, setConfirmingWhatsApp] = useState(false);
+
+  useEffect(() => {
+    if (order) setMethod(order.paymentMethod);
+  }, [order?.id]);
+
   if (!order) return null;
-  const progress = statusProgress(order.status);
+  const progress = adminStatusStep(order);
   const dineIn = order.serviceType === "dine_in";
+  const whatsappConfirmed = isWhatsappConfirmationVerified({
+    confirmedAt: order.whatsappConfirmedAt,
+    confirmedBy: order.whatsappConfirmedBy,
+  });
+  const confirmerName =
+    state.staff.find(
+      (member) => member.profileId === order.whatsappConfirmedBy,
+    )?.name ??
+    (staffSession && staffSession.id === order.whatsappConfirmedBy
+      ? staffSession.fullName
+      : "Personal autorizado");
+  const confirmWhatsApp = async () => {
+    setConfirmingWhatsApp(true);
+    try {
+      await onWhatsAppConfirm(order.id);
+      notify("Validación de WhatsApp registrada", "success");
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar la validación. Inténtalo de nuevo.",
+        "error",
+      );
+    } finally {
+      setConfirmingWhatsApp(false);
+    }
+  };
   return (
     <Modal
       open={Boolean(order)}
@@ -2014,7 +3369,11 @@ function OrderDetailDrawer({
 
       <div className="order-drawer__status">
         <div>
-          <StatusBadge status={order.status} serviceType={order.serviceType} />
+          <StatusBadge
+            status={order.status}
+            serviceType={order.serviceType}
+            label={adminStatusLabel(order)}
+          />
           <span>
             {order.status === "delivered"
               ? dineIn
@@ -2024,9 +3383,16 @@ function OrderDetailDrawer({
           </span>
         </div>
         <div className="order-drawer__progress">
-          {[0, 1, 2, 3, 4].map((step) => (
+          {[0, 1, 2, 3].map((step) => (
             <span key={step} className={step <= progress ? "is-done" : ""} />
           ))}
+        </div>
+        <div className="order-status-auto">
+          <Info size={14} />
+          <span>
+            El estado se actualiza automáticamente desde Cocina, Mesero o
+            Domicilios. Aquí solo se consulta.
+          </span>
         </div>
       </div>
 
@@ -2062,6 +3428,58 @@ function OrderDetailDrawer({
             <small>{order.addressNotes || (dineIn ? "Servicio en mesa · Local físico" : "Sin indicaciones adicionales")}</small>
           </span>
         </div>
+        {order.paymentNotes && (
+          <div className="address-block">
+            <MessageCircle size={16} />
+            <span>
+              <strong>Notas del cliente</strong>
+              <small>{order.paymentNotes}</small>
+            </span>
+          </div>
+        )}
+      </div>
+
+      <div className="drawer-section drawer-section--whatsapp">
+        <span className="drawer-label">Validación del pedido</span>
+        <div className={`order-whatsapp ${whatsappConfirmed ? "is-confirmed" : "is-pending"}`}>
+          <span className="order-whatsapp__icon">
+            <MessageCircle size={16} />
+          </span>
+          <span className="order-whatsapp__copy">
+            <strong>
+              {order.whatsappConfirmedAt
+                ? "Confirmado por WhatsApp"
+                : "Sin verificar · riesgo de fraude"}
+            </strong>
+            <small>
+              {order.whatsappConfirmedAt
+                ? `Confirmación registrada ${formatClock(order.whatsappConfirmedAt)}`
+                : "Solicita al cliente validar el pedido por WhatsApp antes de prepararlo o despacharlo."}
+            </small>
+          </span>
+          {!whatsappConfirmed && (
+            <span className="order-whatsapp__actions">
+              {customerWhatsAppNumber(order.phone) && (
+                <a
+                  href={buildCustomerOrderWhatsAppLink(order)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="order-whatsapp__link"
+                >
+                  Solicitar
+                  <ArrowUpRight size={13} />
+                </a>
+              )}
+              <button
+                type="button"
+                className="order-whatsapp__confirm"
+                onClick={() => onWhatsAppConfirm(order.id)}
+              >
+                Marcar verificado
+              </button>
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="drawer-section">
@@ -2086,6 +3504,12 @@ function OrderDetailDrawer({
           <span>{dineIn ? "Servicio en mesa" : "Domicilio"}</span>
           <span>{dineIn ? "Incluido" : money(order.deliveryFee)}</span>
         </div>
+        {order.tip ? (
+          <div>
+            <span>Propina</span>
+            <span>{money(order.tip)}</span>
+          </div>
+        ) : null}
         <div><span>Total</span><strong>{money(order.total)}</strong></div>
       </div>
 
@@ -2094,7 +3518,10 @@ function OrderDetailDrawer({
           <CreditCard size={15} />
           <span>
             <small>Método de pago</small>
-            <strong>{order.paymentMethod === "card" ? "Tarjeta · •••• 4242" : "Efectivo contra entrega"}</strong>
+            <strong>
+              {PAYMENT_LABELS[order.paymentMethod]}
+              {order.paidAt ? " · Pagado" : " · Pago al recibir"}
+            </strong>
           </span>
         </div>
         <div>
@@ -2106,15 +3533,70 @@ function OrderDetailDrawer({
         </div>
       </div>
 
+      <div className="drawer-section">
+        <span className="drawer-label">Cobro del pedido</span>
+        {order.paidAt ? (
+          <div className="order-payment order-payment--paid">
+            <span className="order-payment__state">
+              <Check size={14} />
+              Pagada
+            </span>
+            <span className="order-payment__detail">
+              {PAYMENT_LABELS[order.paymentMethod]} · {formatClock(order.paidAt)}
+            </span>
+          </div>
+        ) : (
+          <div className="order-payment">
+            <div className="pay-methods" role="group" aria-label="Método de pago">
+              {PAYMENT_METHODS.map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  className={method === option ? "is-active" : ""}
+                  onClick={() => setMethod(option)}
+                >
+                  {option === "cash" ? <Banknote size={14} /> : <Smartphone size={14} />}
+                  {PAYMENT_LABELS[option]}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn--success btn--full"
+              onClick={() => onPay(order, method)}
+            >
+              <Check size={15} />
+              Marcar como pagada · {money(order.total)}
+            </button>
+          </div>
+        )}
+      </div>
+
       <div className="order-drawer__actions">
-        <button type="button" className="btn btn--outline" onClick={() => notify("Comanda enviada a impresión", "info")}>
+        <button
+          type="button"
+          className="btn btn--outline"
+          onClick={() => {
+            // Carga diferida: el generador de PDF no pesa en la carga inicial.
+            void import("../lib/pdf")
+              .then(({ downloadOrderPdf }) => {
+                downloadOrderPdf(order, storeInfo);
+              })
+              .catch(() => {
+                notify("No se pudo generar el PDF. Inténtalo de nuevo.", "error");
+              });
+          }}
+          title="Genera el PDF. La impresión se hace después desde el archivo."
+        >
           <Printer size={15} />
-          Imprimir
+          Generar PDF
         </button>
-        <button type="button" className="btn btn--primary" onClick={() => onTrack(order)}>
-          <ExternalLink size={15} />
-          Seguimiento
-        </button>
+        {whatsappConfirmed && (
+          <button type="button" className="btn btn--primary" onClick={() => onTrack(order)}>
+            <ExternalLink size={15} />
+            Ver seguimiento
+          </button>
+        )}
       </div>
     </Modal>
   );
@@ -2138,7 +3620,7 @@ function emptyProduct(): Product {
     id: `product-${Date.now()}`,
     name: "",
     description: "",
-    price: 15900,
+    price: DEFAULT_NEW_PRODUCT_PRICE,
     category: "Tacos",
     image: imageOptions[0],
     spicy: 0,
@@ -2160,12 +3642,17 @@ function ProductEditor({
   onSave: (product: Product) => void;
 }) {
   const [form, setForm] = useState<Product>(product ?? emptyProduct());
+  const [priceInput, setPriceInput] = useState(
+    String(product?.price ?? emptyProduct().price),
+  );
   const [error, setError] = useState("");
 
   // Reset the form whenever a different product is opened.
   useEffect(() => {
     if (!open) return;
-    setForm(product ? { ...product } : emptyProduct());
+    const nextProduct = product ? { ...product } : emptyProduct();
+    setForm(nextProduct);
+    setPriceInput(String(nextProduct.price));
     setError("");
   }, [open, product]);
 
@@ -2183,8 +3670,10 @@ function ProductEditor({
       setError("Una descripción corta ayuda a vender el antojo.");
       return;
     }
-    if (!form.price || form.price < 1000) {
-      setError("Ingresa un precio válido.");
+    if (!isValidCopProductPrice(form.price)) {
+      setError(
+        `Ingresa un precio entre ${money(1_000)} y ${money(MAX_COP_PRODUCT_PRICE)} COP.`,
+      );
       return;
     }
     onSave({ ...form, name: form.name.trim(), description: form.description.trim() });
@@ -2242,11 +3731,22 @@ function ProductEditor({
             <label className="form-field">
               <span>Precio (COP)</span>
               <input
-                type="number"
-                min={1000}
-                step={100}
-                value={form.price}
-                onChange={(event) => update("price", Number(event.target.value))}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={16}
+                value={priceInput}
+                onChange={(event) => {
+                  const value = sanitizeCopPriceInput(event.target.value);
+                  setPriceInput(value);
+                  update("price", parseCopPriceInput(value));
+                }}
+                onBlur={() => {
+                  const value = canonicalizeCopPriceInput(priceInput);
+                  setPriceInput(value);
+                  update("price", parseCopPriceInput(value));
+                }}
+                aria-label="Precio en pesos colombianos"
               />
             </label>
             <label className="form-field">
