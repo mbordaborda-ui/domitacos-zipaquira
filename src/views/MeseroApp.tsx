@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   Banknote,
   Bell,
@@ -7,7 +8,6 @@ import {
   ChefHat,
   ClipboardList,
   Clock3,
-  CreditCard,
   HandPlatter,
   Info,
   MessageCircle,
@@ -15,6 +15,7 @@ import {
   Plus,
   Search,
   ShieldCheck,
+  Smartphone,
   Users,
   Wallet,
   X,
@@ -29,17 +30,28 @@ import {
   useToast,
 } from "../components/UI";
 import { TABLES, WAITER_NAME, type TableSpot } from "../data";
-import type { Category, Order, PaymentMethod, TableZone } from "../types";
+import type {
+  Category,
+  Order,
+  PaymentMethod,
+  StaffStatus,
+  TableZone,
+} from "../types";
 import {
   formatClock,
   minutesAgo,
   money,
   orderItemsCount,
   PAYMENT_LABELS,
+  PAYMENT_METHODS,
   tablePaymentSummary,
   timeAgo,
   type TablePaymentSummary,
 } from "../lib";
+import {
+  isWhatsappConfirmationVerified,
+} from "../lib/whatsappConfirmation";
+import { staffShiftLabel } from "../lib/staffManagement";
 
 const ZONES: TableZone[] = ["Salón", "Terraza", "Barra"];
 
@@ -69,7 +81,16 @@ const tableStateLabel = (group: TableGroup) => {
 };
 
 export default function MeseroApp() {
-  const { state, updateOrderStatus, releaseTable, payTable, reopenTable } = useApp();
+  const {
+    state,
+    staffSession,
+    canConfirmOrderWhatsApp,
+    updateOrderStatus,
+    confirmOrderWhatsApp,
+    releaseTable,
+    payTable,
+    reopenTable,
+  } = useApp();
   const { notify } = useToast();
   const [now, setNow] = useState(Date.now());
   const [tableOpen, setTableOpen] = useState<number | null>(null);
@@ -77,6 +98,38 @@ export default function MeseroApp() {
     tableNumber: number;
     round: boolean;
   } | null>(null);
+
+  const currentStaff = useMemo(() => {
+    if (!staffSession) return undefined;
+    return (
+      state.staff.find((member) => member.profileId === staffSession.id) ??
+      state.staff.find(
+        (member) =>
+          member.role === "Mesero" &&
+          member.name.trim().toLocaleLowerCase() ===
+            staffSession.fullName.trim().toLocaleLowerCase(),
+      )
+    );
+  }, [staffSession, state.staff]);
+  const waiterName = currentStaff?.name ?? staffSession?.fullName ?? WAITER_NAME;
+  const waiterStatus = currentStaff?.status;
+  const waiterStatusLabels: Record<StaffStatus, string> = {
+    active: "En turno",
+    break: "En descanso",
+    off: "Fuera de turno",
+  };
+  const waiterStatusLabel = staffSession
+    ? waiterStatus
+      ? waiterStatusLabels[waiterStatus]
+      : "Estado sin vincular"
+    : waiterStatusLabels.active;
+  const waiterStatusTone = staffSession ? waiterStatus ?? "unlinked" : "active";
+
+  const goHome = () => {
+    setTableOpen(null);
+    setComposer(null);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
 
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -151,14 +204,28 @@ export default function MeseroApp() {
       : (tableGroups.find((group) => group.table.number === tableOpen) ?? null);
 
   const serve = (order: Order) => {
-    updateOrderStatus(order.id, "delivered");
+    void updateOrderStatus(order.id, "delivered");
     notify(
       `Mesa ${order.tableNumber} · ${order.code} servida. ¡Buen provecho!`,
     );
   };
 
-  const release = (tableNumber: number) => {
-    if (releaseTable(tableNumber)) {
+  const confirmWhatsApp = async (orderId: string) => {
+    try {
+      await confirmOrderWhatsApp(orderId);
+      notify("Validación de WhatsApp registrada", "success");
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar la validación. Inténtalo de nuevo.",
+        "error",
+      );
+    }
+  };
+
+  const release = async (tableNumber: number) => {
+    if (await releaseTable(tableNumber)) {
       notify(`Mesa ${tableNumber} libre. Lista para un nuevo pedido.`);
       setTableOpen(null);
     } else {
@@ -174,8 +241,8 @@ export default function MeseroApp() {
     }
   };
 
-  const pay = (tableNumber: number, method: PaymentMethod) => {
-    const amount = payTable(tableNumber, method);
+  const pay = async (tableNumber: number, method: PaymentMethod) => {
+    const amount = await payTable(tableNumber, method);
     if (amount > 0) {
       notify(
         `Mesa ${tableNumber} cobrada: ${money(amount)} · ${PAYMENT_LABELS[method]}`,
@@ -185,8 +252,8 @@ export default function MeseroApp() {
     }
   };
 
-  const reopen = (tableNumber: number) => {
-    if (reopenTable(tableNumber)) {
+  const reopen = async (tableNumber: number) => {
+    if (await reopenTable(tableNumber)) {
       notify(`Cuenta de la mesa ${tableNumber} reabierta`, "info");
     }
   };
@@ -200,7 +267,9 @@ export default function MeseroApp() {
     <div className="waiter-app">
       <header className="waiter-topbar">
         <div className="waiter-topbar__brand">
-          <Brand />
+          <button type="button" className="brand-button" onClick={goHome} aria-label="Ir al inicio">
+            <Brand />
+          </button>
           <span className="waiter-mode">
             <HandPlatter size={13} />
             Modo mesero
@@ -216,8 +285,9 @@ export default function MeseroApp() {
         </div>
 
         <div className="waiter-topbar__right">
-          <span className="waiter-online">
-            <span className="live-dot" /> En turno
+          <span className={`waiter-online waiter-online--${waiterStatusTone}`} role="status" aria-live="polite">
+            <span className={`waiter-status-dot waiter-status-dot--${waiterStatusTone}`} />
+            {waiterStatusLabel}
           </span>
           <RoleSwitcher />
           <button
@@ -236,9 +306,9 @@ export default function MeseroApp() {
             <Bell size={17} />
           </button>
           <div className="waiter-user">
-            <Avatar name={WAITER_NAME} size="sm" tone="green" />
+            <Avatar name={waiterName} size="sm" tone="green" />
             <span>
-              <strong>Camila</strong>
+              <strong>{waiterName.split(" ")[0]}</strong>
               <small>Mesero</small>
             </span>
           </div>
@@ -267,12 +337,11 @@ export default function MeseroApp() {
             </span>
             <span>
               <small>Tu turno</small>
-              <strong>2:00 p.m. – 10:00 p.m.</strong>
+              <strong>{staffShiftLabel(currentStaff?.shift)}</strong>
             </span>
-            <span className="waiter-shift__progress">
-              <span style={{ width: "62%" }} />
-            </span>
-            <small>62% completado</small>
+            <small className={`waiter-shift__status waiter-shift__status--${waiterStatusTone}`}>
+              {waiterStatusLabel}
+            </small>
           </div>
         </div>
 
@@ -452,14 +521,15 @@ export default function MeseroApp() {
             <div className="waiter-turn">
               <div className="waiter-turn__head">
                 <span className="eyebrow eyebrow--small">Tu turno</span>
-                <span className="waiter-online">
-                  <span className="live-dot" /> Activo
+                <span className={`waiter-online waiter-online--${waiterStatusTone}`} role="status" aria-live="polite">
+                  <span className={`waiter-status-dot waiter-status-dot--${waiterStatusTone}`} />
+                  {waiterStatusLabel}
                 </span>
               </div>
               <div className="waiter-turn__person">
-                <Avatar name={WAITER_NAME} tone="green" />
+                <Avatar name={waiterName} tone="green" />
                 <div>
-                  <strong>{WAITER_NAME}</strong>
+                  <strong>{waiterName}</strong>
                   <small>Mesero · Salón y terraza</small>
                 </div>
               </div>
@@ -479,11 +549,8 @@ export default function MeseroApp() {
               </div>
               <div className="waiter-turn__meter">
                 <div>
-                  <span>Turno 2:00 – 10:00 p.m.</span>
-                  <strong>62%</strong>
-                </div>
-                <div className="waiter-turn__bar">
-                  <span style={{ width: "62%" }} />
+                  <span>{staffShiftLabel(currentStaff?.shift)}</span>
+                  <strong>{waiterStatusLabel}</strong>
                 </div>
               </div>
             </div>
@@ -542,7 +609,7 @@ export default function MeseroApp() {
                       <span className="waiter-bills__copy">
                         <strong>Mesa {group.table.number}</strong>
                         <small>
-                          {PAYMENT_LABELS[group.bill.paidMethod ?? "card"]}
+                          {PAYMENT_LABELS[group.bill.paidMethod ?? "cash"]}
                           {group.bill.lastPaidAt
                             ? ` · ${formatClock(group.bill.lastPaidAt)}`
                             : ""}
@@ -603,7 +670,8 @@ export default function MeseroApp() {
 
       <footer className="waiter-footer">
         <span>
-          <span className="live-dot" /> Turno activo · {WAITER_NAME}
+          <span className={`waiter-status-dot waiter-status-dot--${waiterStatusTone}`} />
+          {waiterStatusLabel} · {waiterName}
         </span>
         <span>DomiTacos · Mesero v2.0</span>
         <span className="waiter-footer__hint">
@@ -616,6 +684,8 @@ export default function MeseroApp() {
           group={selectedGroup}
           onClose={() => setTableOpen(null)}
           onServe={serve}
+          canConfirmWhatsapp={canConfirmOrderWhatsApp}
+          onWhatsAppConfirm={confirmWhatsApp}
           onComposer={(round) => openComposer(selectedGroup.table.number, round)}
           onRelease={() => release(selectedGroup.table.number)}
           onPay={(method) => pay(selectedGroup.table.number, method)}
@@ -628,7 +698,11 @@ export default function MeseroApp() {
           key={`${composer.tableNumber}-${composer.round ? "round" : "new"}`}
           tableNumber={composer.tableNumber}
           round={composer.round}
-          onClose={() => setComposer(null)}
+          waiterName={waiterName}
+          onBackToTable={() => {
+            setComposer(null);
+            setTableOpen(composer.tableNumber);
+          }}
         />
       )}
     </div>
@@ -692,6 +766,8 @@ function TableDrawer({
   group,
   onClose,
   onServe,
+  canConfirmWhatsapp: canVerifyWhatsApp,
+  onWhatsAppConfirm,
   onComposer,
   onRelease,
   onPay,
@@ -700,17 +776,30 @@ function TableDrawer({
   group: TableGroup;
   onClose: () => void;
   onServe: (order: Order) => void;
+  canConfirmWhatsapp: boolean;
+  onWhatsAppConfirm: (orderId: string) => Promise<void>;
   onComposer: (round: boolean) => void;
   onRelease: () => void;
   onPay: (method: PaymentMethod) => void;
   onReopen: () => void;
 }) {
-  const [payMethod, setPayMethod] = useState<PaymentMethod>("card");
+  const { state, staffSession } = useApp();
+  const [payMethod, setPayMethod] = useState<PaymentMethod>("cash");
+  const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
   const allServed =
     group.orders.length > 0 &&
     group.orders.every((order) => order.status === "delivered");
   const canRelease = allServed && group.bill.dueTotal === 0;
   const ready = group.ready.length;
+
+  const confirmOrder = async (orderId: string) => {
+    setConfirmingOrderId(orderId);
+    try {
+      await onWhatsAppConfirm(orderId);
+    } finally {
+      setConfirmingOrderId(null);
+    }
+  };
 
   return (
     <Modal
@@ -824,22 +913,17 @@ function TableDrawer({
             {!group.bill.allPaid ? (
               <>
                 <div className="waiter-payment__methods">
-                  <button
-                    type="button"
-                    className={payMethod === "cash" ? "is-active" : ""}
-                    onClick={() => setPayMethod("cash")}
-                  >
-                    <Banknote size={15} />
-                    Efectivo
-                  </button>
-                  <button
-                    type="button"
-                    className={payMethod === "card" ? "is-active" : ""}
-                    onClick={() => setPayMethod("card")}
-                  >
-                    <CreditCard size={15} />
-                    Tarjeta
-                  </button>
+                  {PAYMENT_METHODS.map((option) => (
+                    <button
+                      key={option}
+                      type="button"
+                      className={payMethod === option ? "is-active" : ""}
+                      onClick={() => setPayMethod(option)}
+                    >
+                      {option === "cash" ? <Banknote size={15} /> : <Smartphone size={15} />}
+                      {PAYMENT_LABELS[option]}
+                    </button>
+                  ))}
                 </div>
                 <button
                   type="button"
@@ -854,7 +938,7 @@ function TableDrawer({
               <div className="waiter-payment__done">
                 <span>
                   <Check size={14} />
-                  {PAYMENT_LABELS[group.bill.paidMethod ?? "card"]}
+                  {PAYMENT_LABELS[group.bill.paidMethod ?? "cash"]}
                   {group.bill.lastPaidAt
                     ? ` · ${formatClock(group.bill.lastPaidAt)}`
                     : ""}
@@ -921,6 +1005,52 @@ function TableDrawer({
                     </span>
                   )}
                 </div>
+                <div
+                  className={`waiter-order__whatsapp ${
+                    isWhatsappConfirmationVerified({
+                      confirmedAt: order.whatsappConfirmedAt,
+                      confirmedBy: order.whatsappConfirmedBy,
+                    })
+                      ? "is-confirmed"
+                      : "is-pending"
+                  }`}
+                >
+                  {isWhatsappConfirmationVerified({
+                    confirmedAt: order.whatsappConfirmedAt,
+                    confirmedBy: order.whatsappConfirmedBy,
+                  }) ? (
+                    <span>
+                      Validó{" "}
+                      {state.staff.find(
+                        (member) =>
+                          member.profileId === order.whatsappConfirmedBy,
+                      )?.name ??
+                        (staffSession &&
+                        staffSession.id === order.whatsappConfirmedBy
+                          ? staffSession.fullName
+                          : "personal autorizado")}{" "}
+                      ·{" "}
+                      {formatClock(order.whatsappConfirmedAt!)}
+                    </span>
+                  ) : (
+                    <>
+                      <span>Validar mensaje recibido</span>
+                      {canVerifyWhatsApp && (
+                        <button
+                          type="button"
+                          className="btn btn--outline btn--sm"
+                          onClick={() => void confirmOrder(order.id)}
+                          disabled={confirmingOrderId === order.id}
+                          aria-busy={confirmingOrderId === order.id}
+                        >
+                          {confirmingOrderId === order.id
+                            ? "Registrando…"
+                            : "Confirmar WhatsApp"}
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
               </article>
             ))}
           </div>
@@ -960,11 +1090,13 @@ function TableDrawer({
 function OrderComposer({
   tableNumber,
   round,
-  onClose,
+  waiterName,
+  onBackToTable,
 }: {
   tableNumber: number;
   round: boolean;
-  onClose: () => void;
+  waiterName: string;
+  onBackToTable: () => void;
 }) {
   const { state, placeTableOrder } = useApp();
   const { notify } = useToast();
@@ -1015,16 +1147,16 @@ function OrderComposer({
     });
   };
 
-  const submit = () => {
+  const submit = async () => {
     if (!selectedLines.length) {
       notify("Agrega al menos un producto a la comanda", "error");
       return;
     }
-    const order = placeTableOrder({
+    const order = await placeTableOrder({
       tableNumber,
       customerName,
       phone,
-      paymentMethod: "card",
+      paymentMethod: "cash",
       waiter: WAITER_NAME,
       items: selectedLines.map((line) => ({
         productId: line.product.id,
@@ -1039,19 +1171,27 @@ function OrderComposer({
     notify(
       `${order.code} enviada a cocina · Mesa ${tableNumber}${round ? " · nueva ronda" : ""}`,
     );
-    onClose();
+    onBackToTable();
   };
 
   return (
     <Modal
       open
-      onClose={onClose}
+      onClose={onBackToTable}
       position="right"
       className="waiter-composer"
       label="Cerrar comanda"
     >
       <div className="waiter-composer__head">
-        <div>
+        <button
+          type="button"
+          className="waiter-composer__back"
+          onClick={onBackToTable}
+        >
+          <ArrowLeft size={15} />
+          Volver a la mesa
+        </button>
+        <div className="waiter-composer__head-copy">
           <span className="eyebrow eyebrow--small">
             {round ? "Nueva ronda" : "Nueva comanda"}
           </span>
@@ -1059,13 +1199,13 @@ function OrderComposer({
             Mesa {table.number} <em>· {table.zone}</em>
           </h2>
           <p>
-            {table.seats} puestos · {WAITER_NAME}
+            {table.seats} puestos · {waiterName}
           </p>
         </div>
         <button
           type="button"
           className="icon-button"
-          onClick={onClose}
+          onClick={onBackToTable}
           aria-label="Cerrar"
         >
           <X size={18} />

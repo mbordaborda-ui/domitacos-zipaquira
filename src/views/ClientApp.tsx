@@ -1,21 +1,21 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowRight,
-  ArrowUpRight,
   BadgeCheck,
   Banknote,
   Bike,
   Check,
   ChefHat,
+  ChevronDown,
   ChevronRight,
   Clock3,
-  CreditCard,
-  CupSoda,
   Download,
   Flame,
   Home,
   Instagram,
+  KeyRound,
+  Landmark,
   Leaf,
   Loader2,
   MapPin,
@@ -24,16 +24,16 @@ import {
   PackageCheck,
   Phone,
   Plus,
-  ReceiptText,
+  Quote,
   Repeat2,
   Search,
   ShieldCheck,
   ShoppingBag,
+  Smartphone,
   Sparkles,
   Star,
   Timer,
   Trash2,
-  Users,
   UtensilsCrossed,
   X,
 } from "lucide-react";
@@ -44,6 +44,8 @@ import {
   RoleSwitcher,
   StatusBadge,
   TacoMark,
+  ThemeToggle,
+  isModalBackInProgress,
   useToast,
 } from "../components/UI";
 import type {
@@ -61,12 +63,30 @@ import {
   money,
   orderEta,
   orderLocation,
+  parseSchedule,
   statusLabelFor,
   statusProgress,
   timeAgo,
 } from "../lib";
-import { DELIVERY_FEE, STORE, TABLES, tableZone } from "../data";
-import { Avocado, PapelPicado, SalsaBowl } from "../components/Fiesta";
+import { DELIVERY_FEE, STORE } from "../data";
+import { Cactus, PapelPicado, Pinata } from "../components/Fiesta";
+import {
+  AgaveIcon,
+  ChileIcon,
+  DrinkIcon,
+  MaizeIcon,
+  SalsaIcon,
+  TacoIcon,
+} from "../components/MexicanIcons";
+import {
+  buildGeneralWhatsAppLink,
+  buildRestaurantOrderWhatsAppLink,
+} from "../lib/whatsapp";
+import { isWhatsappConfirmationVerified } from "../lib/whatsappConfirmation";
+import {
+  buildCartForRepeatOrder,
+  hasUnavailableRepeatOrderItems,
+} from "../lib/orderActions";
 
 const categories: Array<"Todos" | Category> = [
   "Todos",
@@ -77,24 +97,237 @@ const categories: Array<"Todos" | Category> = [
 ];
 
 const categoryIcons: Record<(typeof categories)[number], ReactNode> = {
-  Todos: <UtensilsCrossed size={14} />,
-  Tacos: <Flame size={14} />,
-  Especiales: <Sparkles size={14} />,
-  "Para compartir": <Users size={14} />,
-  Bebidas: <CupSoda size={14} />,
+  Todos: <AgaveIcon size={15} />,
+  Tacos: <TacoIcon size={15} />,
+  Especiales: <ChileIcon size={15} />,
+  "Para compartir": <SalsaIcon size={15} />,
+  Bebidas: <DrinkIcon size={15} />,
 };
 
+const badgeLabel = (badge?: string) => {
+  if (!badge) return "";
+  const value = badge.toLowerCase();
+  if (value.includes("favorito")) return "Favorito";
+  if (value.includes("pedido")) return "Más pedido";
+  if (value.includes("nuevo")) return "Nuevo";
+  return badge;
+};
+
+const paymentMethodOptions: Array<{
+  id: PaymentMethod;
+  title: string;
+  detail: string;
+  icon: ReactNode;
+}> = [
+  {
+    id: "nequi",
+    title: "Nequi",
+    detail: "Transfiere al recibir",
+    icon: <Smartphone size={20} />,
+  },
+  {
+    id: "daviplata",
+    title: "Daviplata",
+    detail: "Transfiere al recibir",
+    icon: <Smartphone size={20} />,
+  },
+  {
+    id: "bancolombia",
+    title: "Bancolombia",
+    detail: "Transferencia al recibir",
+    icon: <Landmark size={20} />,
+  },
+  {
+    id: "llaves",
+    title: "Llaves",
+    detail: "Pago con Llaves al recibir",
+    icon: <KeyRound size={20} />,
+  },
+  {
+    id: "cash",
+    title: "Efectivo",
+    detail: "Paga cuando recibas",
+    icon: <Banknote size={20} />,
+  },
+];
+
+/** Importe con conteo animado y respeto por movimiento reducido. */
+function AnimatedMoney({ value }: { value: number }) {
+  const [display, setDisplay] = useState(0);
+  const previous = useRef(0);
+
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setDisplay(value);
+      previous.current = value;
+      return;
+    }
+    const from = previous.current;
+    const start = performance.now();
+    let frame = 0;
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - start) / 480);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const next = Math.round(from + (value - from) * eased);
+      setDisplay(next);
+      if (progress < 1) {
+        frame = window.requestAnimationFrame(step);
+      } else {
+        previous.current = value;
+      }
+    };
+    frame = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(frame);
+  }, [value]);
+
+  return <>{money(display)}</>;
+}
+
 type ClientPage = "home" | "tracking";
+const CLIENT_HISTORY_KEY = "__domitacosClientPage";
+const CLIENT_SCROLL_KEY = "__domitacosScrollY";
+
+/** Vuela la foto del producto desde el botón hasta el carrito del header. */
+function flyProductToCart(product: Product, anchor: HTMLElement) {
+  const cart = document.querySelector<HTMLElement>(".cart-button");
+  if (!cart || !("animate" in Element.prototype)) return false;
+
+  const start = anchor.getBoundingClientRect();
+  const end = cart.getBoundingClientRect();
+  const size = 46;
+  const startX = start.left + start.width / 2 - size / 2;
+  const startY = start.top + start.height / 2 - size / 2;
+  const endX = end.left + end.width / 2;
+  const endY = end.top + end.height / 2;
+  const deltaX = endX - (startX + size / 2);
+  const deltaY = endY - (startY + size / 2);
+
+  const flyer = document.createElement("div");
+  flyer.className = "fly-to-cart";
+  flyer.style.left = `${startX}px`;
+  flyer.style.top = `${startY}px`;
+  flyer.style.width = `${size}px`;
+  flyer.style.height = `${size}px`;
+
+  const image = document.createElement("img");
+  image.src = product.image;
+  image.alt = "";
+  flyer.appendChild(image);
+  document.body.appendChild(flyer);
+
+  const animation = flyer.animate(
+    [
+      { transform: "translate(0, 0) scale(1)", opacity: 1 },
+      {
+        transform: `translate(${deltaX * 0.55}px, ${deltaY * 0.55 - 48}px) scale(0.72) rotate(10deg)`,
+        opacity: 0.95,
+        offset: 0.55,
+      },
+      {
+        transform: `translate(${deltaX}px, ${deltaY}px) scale(0.16)`,
+        opacity: 0.12,
+      },
+    ],
+    {
+      duration: 620,
+      easing: "cubic-bezier(0.2, 0.85, 0.2, 1)",
+      fill: "forwards",
+    },
+  );
+
+  const finish = () => {
+    flyer.remove();
+    cart.classList.add("is-bumping");
+    window.setTimeout(() => cart.classList.remove("is-bumping"), 420);
+  };
+
+  animation.onfinish = finish;
+  window.setTimeout(() => {
+    if (flyer.isConnected) finish();
+  }, 900);
+  return true;
+}
 
 export default function ClientApp() {
-  const { state, activeOrder, cartItems, addToCart } = useApp();
+  const {
+    state,
+    activeOrder,
+    cartItems,
+    addToCart,
+    ready,
+    clearTrackingRequest,
+  } = useApp();
   const { notify } = useToast();
-  const [page, setPage] = useState<ClientPage>("home");
+  const [page, setPage] = useState<ClientPage>(() =>
+    window.history.state?.[CLIENT_HISTORY_KEY] === "tracking" ? "tracking" : "home",
+  );
   const [category, setCategory] = useState<(typeof categories)[number]>("Todos");
   const [query, setQuery] = useState("");
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  // El "vuelo" del producto abre el carrito 650 ms después. Si el cliente ya
+  // abrió el carrito o pasó al checkout, ese temporizador no debe reabrirlo
+  // encima del pago.
+  const cartOpenTimer = useRef<number | null>(null);
+
+  const cancelCartOpenTimer = () => {
+    if (cartOpenTimer.current !== null) {
+      window.clearTimeout(cartOpenTimer.current);
+      cartOpenTimer.current = null;
+    }
+  };
+
+  const openCart = () => {
+    cancelCartOpenTimer();
+    setCartOpen(true);
+  };
+
+  useEffect(() => cancelCartOpenTimer, []);
+
+  useEffect(() => {
+    const current =
+      window.history.state && typeof window.history.state === "object"
+        ? window.history.state
+        : {};
+    if (current[CLIENT_HISTORY_KEY] !== page) {
+      window.history.replaceState(
+        { ...current, [CLIENT_HISTORY_KEY]: page },
+        "",
+        window.location.href,
+      );
+    }
+
+    const restorePage = (event: PopStateEvent) => {
+      // Modal Back restores its own history entry and closes the overlay;
+      // don't also switch the page underneath it for the same event.
+      if (isModalBackInProgress() || document.querySelector(".modal")) return;
+      const nextPage: ClientPage =
+        event.state?.[CLIENT_HISTORY_KEY] === "tracking" ? "tracking" : "home";
+      setPage(nextPage);
+      if (nextPage === "home") {
+        const scrollY = Number(event.state?.[CLIENT_SCROLL_KEY] ?? 0);
+        window.requestAnimationFrame(() => window.scrollTo(0, scrollY));
+      }
+    };
+
+    window.addEventListener("popstate", restorePage);
+    return () => window.removeEventListener("popstate", restorePage);
+  }, []);
+
+  useEffect(() => {
+    if (!ready || page !== "tracking" || activeOrder) return;
+    setPage("home");
+    const current =
+      window.history.state && typeof window.history.state === "object"
+        ? window.history.state
+        : {};
+    window.history.replaceState(
+      { ...current, [CLIENT_HISTORY_KEY]: "home" },
+      "",
+      window.location.href,
+    );
+  }, [ready, page, activeOrder]);
 
   const filteredProducts = useMemo(() => {
     return state.products.filter((product) => {
@@ -108,9 +341,61 @@ export default function ClientApp() {
     });
   }, [state.products, category, query]);
 
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target &&
+        ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+      if (typing || document.querySelector(".modal")) return;
+
+      if (event.key === "/" && page === "home") {
+        event.preventDefault();
+        const input = document.querySelector<HTMLInputElement>(".menu-search input");
+        input?.focus();
+        input?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+
+      if (event.key.toLowerCase() === "c" && !event.metaKey && !event.ctrlKey) {
+        cancelCartOpenTimer();
+        setCartOpen(true);
+      }
+    };
+
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [page]);
+
+  const goHome = () => {
+    const current =
+      window.history.state && typeof window.history.state === "object"
+        ? window.history.state
+        : {};
+    const hasOpenModal =
+      checkoutOpen || cartOpen || selectedProduct !== null;
+
+    if (
+      page === "tracking" &&
+      current[CLIENT_HISTORY_KEY] === "tracking" &&
+      !hasOpenModal
+    ) {
+      window.history.back();
+      return;
+    }
+
+    window.history.replaceState(
+      { ...current, [CLIENT_HISTORY_KEY]: "home" },
+      "",
+      window.location.href,
+    );
+    setPage("home");
+    const scrollY = Number(current[CLIENT_SCROLL_KEY] ?? 0);
+    window.requestAnimationFrame(() => window.scrollTo({ top: scrollY, behavior: "instant" }));
+  };
+
   const goToSection = (id: string) => {
     if (page !== "home") {
-      setPage("home");
+      goHome();
       window.setTimeout(() => {
         document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 80);
@@ -120,14 +405,60 @@ export default function ClientApp() {
   };
 
   const openTracking = () => {
+    if (
+      !activeOrder ||
+      !isWhatsappConfirmationVerified({
+        confirmedAt: activeOrder.whatsappConfirmedAt,
+        confirmedBy: activeOrder.whatsappConfirmedBy,
+      })
+    ) {
+      notify(
+        "El seguimiento estará disponible cuando el equipo valide el mensaje recibido.",
+        "info",
+      );
+      return;
+    }
+    if (page !== "tracking") {
+      const current =
+        window.history.state && typeof window.history.state === "object"
+          ? window.history.state
+          : {};
+      const homeState = {
+        ...current,
+        [CLIENT_HISTORY_KEY]: "home",
+        [CLIENT_SCROLL_KEY]: window.scrollY,
+      };
+      window.history.replaceState(homeState, "", window.location.href);
+      window.history.pushState(
+        { ...homeState, [CLIENT_HISTORY_KEY]: "tracking" },
+        "",
+        window.location.href,
+      );
+    }
     setPage("tracking");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  const quickAdd = (product: Product) => {
+  useEffect(() => {
+    if (!state.trackingRequested) return;
+    clearTrackingRequest();
+    openTracking();
+  }, [state.trackingRequested, clearTrackingRequest, activeOrder?.id]);
+
+  const quickAdd = (product: Product, anchor?: HTMLElement) => {
     addToCart(product.id, 1);
+    navigator.vibrate?.(8);
     notify(`${product.name} agregado al pedido`);
-    setCartOpen(true);
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (anchor && !reducedMotion && flyProductToCart(product, anchor)) {
+      cancelCartOpenTimer();
+      cartOpenTimer.current = window.setTimeout(() => {
+        cartOpenTimer.current = null;
+        setCartOpen(true);
+      }, 650);
+    } else {
+      openCart();
+    }
   };
 
   return (
@@ -135,29 +466,20 @@ export default function ClientApp() {
       <ClientHeader
         cartCount={cartItems}
         activeOrder={activeOrder}
-        onCart={() => setCartOpen(true)}
+        onCart={openCart}
         onTracking={openTracking}
         onMenu={() => goToSection("menu")}
         onStory={() => goToSection("story")}
-        onHome={() => {
-          setPage("home");
-          window.scrollTo({ top: 0, behavior: "smooth" });
-        }}
+        onHome={goHome}
       />
       {page === "home" && <PapelPicado />}
 
       {page === "home" ? (
-        <main>
+        <main className="client-main">
           <Hero
             onOrder={() => goToSection("menu")}
             onStory={() => goToSection("story")}
-            onQuickAdd={() => {
-              const pastor = state.products.find((product) => product.id === "pastor");
-              if (pastor) quickAdd(pastor);
-            }}
           />
-
-          <FlavorStrip />
 
           {activeOrder && (
             <ActiveOrderBanner order={activeOrder} onTrack={openTracking} />
@@ -228,13 +550,16 @@ export default function ClientApp() {
                     product={product}
                     index={index}
                     onOpen={() => setSelectedProduct(product)}
-                    onAdd={() => quickAdd(product)}
+                    onAdd={() => setSelectedProduct(product)}
                   />
                 ))}
               </div>
             ) : (
               <div className="menu-empty">
-                <Search size={24} />
+                <span className="menu-empty__illustration" aria-hidden="true">
+                  <Cactus size={42} />
+                  <Search size={20} />
+                </span>
                 <h3>No encontramos ese antojo</h3>
                 <p>Prueba con otro nombre o cambia de categoría.</p>
                 <button
@@ -259,25 +584,29 @@ export default function ClientApp() {
             </div>
           </section>
 
+          <FlavorStrip />
+
+          <ReviewsSection />
+
           <StorySection
             onOrder={() => goToSection("menu")}
-            onQuickAdd={() => {
+            onQuickAdd={(anchor) => {
               const quesabirria = state.products.find(
                 (product) => product.id === "quesabirria",
               );
-              if (quesabirria) quickAdd(quesabirria);
+              if (quesabirria) quickAdd(quesabirria, anchor);
             }}
           />
         </main>
       ) : (
         <TrackingPage
           order={activeOrder}
-          onBack={() => setPage("home")}
+          onBack={goHome}
           onMenu={() => {
-            setPage("home");
+            goHome();
             window.setTimeout(() => goToSection("menu"), 80);
           }}
-          onOpenCart={() => setCartOpen(true)}
+          onOpenCart={openCart}
         />
       )}
 
@@ -285,15 +614,10 @@ export default function ClientApp() {
 
       <MobileNav
         page={page}
-        cartCount={cartItems}
         activeOrder={activeOrder}
-        onHome={() => {
-          setPage("home");
-          window.scrollTo({ top: 0, behavior: "smooth" });
-        }}
+        onHome={goHome}
         onMenu={() => goToSection("menu")}
         onTracking={openTracking}
-        onCart={() => setCartOpen(true)}
       />
 
       <ProductModal
@@ -304,18 +628,23 @@ export default function ClientApp() {
           addToCart(selectedProduct.id, quantity, notes);
           notify(`${selectedProduct.name} agregado al pedido`);
           setSelectedProduct(null);
-          setCartOpen(true);
+          openCart();
         }}
       />
 
       <CartDrawer
         open={cartOpen}
-        onClose={() => setCartOpen(false)}
+        onClose={() => {
+          cancelCartOpenTimer();
+          setCartOpen(false);
+        }}
         onCheckout={() => {
+          cancelCartOpenTimer();
           setCartOpen(false);
           setCheckoutOpen(true);
         }}
         onMenu={() => {
+          cancelCartOpenTimer();
           setCartOpen(false);
           goToSection("menu");
         }}
@@ -330,7 +659,7 @@ export default function ClientApp() {
         }}
         onHome={() => {
           setCheckoutOpen(false);
-          setPage("home");
+          goHome();
         }}
       />
     </div>
@@ -385,6 +714,7 @@ function ClientHeader({
               <strong>Zipaquirá</strong>
             </span>
           </span>
+          <ThemeToggle />
           <div className="header-role">
             <RoleSwitcher />
           </div>
@@ -400,10 +730,19 @@ function ClientHeader({
               <span>Instalar app</span>
             </button>
           )}
-          <button type="button" className="cart-button" onClick={onCart}>
+          <button
+            type="button"
+            className="cart-button"
+            onClick={onCart}
+            aria-label={`Mi pedido, ${cartCount} ${cartCount === 1 ? "producto" : "productos"}`}
+          >
             <ShoppingBag size={18} />
             <span className="cart-button__label">Mi pedido</span>
-            {cartCount > 0 && <span className="cart-button__count">{cartCount}</span>}
+            {cartCount > 0 && (
+              <span key={cartCount} className="cart-button__count">
+                {cartCount}
+              </span>
+            )}
           </button>
         </div>
       </div>
@@ -425,8 +764,8 @@ function FlavorStrip() {
       </div>
       <div className="flavor-strip__cards">
         <article className="flavor-card">
-          <span className="flavor-card__prop flavor-card__prop--taco">
-            <img src="icons/taco-app.svg" alt="" />
+          <span className="flavor-card__prop flavor-card__prop--masa" aria-hidden="true">
+            <MaizeIcon size={24} />
           </span>
           <div>
             <strong>Masa nixtamalizada</strong>
@@ -434,8 +773,8 @@ function FlavorStrip() {
           </div>
         </article>
         <article className="flavor-card">
-          <span className="flavor-card__prop flavor-card__prop--avocado">
-            <Avocado />
+          <span className="flavor-card__prop flavor-card__prop--avocado" aria-hidden="true">
+            <Leaf size={24} />
           </span>
           <div>
             <strong>Aguacate del día</strong>
@@ -443,8 +782,8 @@ function FlavorStrip() {
           </div>
         </article>
         <article className="flavor-card">
-          <span className="flavor-card__prop flavor-card__prop--salsa">
-            <SalsaBowl />
+          <span className="flavor-card__prop flavor-card__prop--salsa" aria-hidden="true">
+            <SalsaIcon size={24} />
           </span>
           <div>
             <strong>Salsas de la casa</strong>
@@ -456,152 +795,68 @@ function FlavorStrip() {
   );
 }
 
-function Hero({
-  onOrder,
-  onStory,
-  onQuickAdd,
-}: {
-  onOrder: () => void;
-  onStory: () => void;
-  onQuickAdd: () => void;
-}) {
+function Hero({ onOrder, onStory }: { onOrder: () => void; onStory: () => void }) {
   return (
     <section className="hero">
-      <div className="hero__texture" />
       <div className="hero__inner">
         <div className="hero__copy">
-          <div className="hero__eyebrow">
-            <span className="hero__eyebrow-icon">
-              <Flame size={13} />
-            </span>
+          <span className="hero__eyebrow">
+            <Flame size={13} />
             Taquería mexicana · Zipaquirá
-          </div>
+          </span>
           <h1>
-            Tacos con <em>alma mexicana</em>, en tu mesa o en tu casa.
+            Tacos con <em>alma mexicana</em>, directo a tu puerta.
           </h1>
           <p className="hero__lede">
-            Masa nixtamalizada, carne al carbón y salsas de la casa. Siéntate en el
-            salón, pide en la terraza o recibe tus tacos calientitos en Zipaquirá.
+            Masa nixtamalizada, carbón y salsas de la casa. Domicilios en
+            Zipaquirá, recién hechos y bien empacados.
           </p>
           <div className="hero__actions">
             <button type="button" className="btn btn--primary btn--lg" onClick={onOrder}>
-              Pedir ahora
+              Ver el menú
               <ArrowRight size={18} />
             </button>
             <button type="button" className="btn btn--ghost btn--lg" onClick={onStory}>
-              Conoce la cocina
-              <ArrowUpRight size={17} />
+              Nuestra cocina
             </button>
-          </div>
-          <div className="hero__proof">
-            <div className="proof-avatars" aria-hidden="true">
-              <span className="proof-avatar proof-avatar--1">MR</span>
-              <span className="proof-avatar proof-avatar--2">JC</span>
-              <span className="proof-avatar proof-avatar--3">AL</span>
-            </div>
-            <div className="proof-copy">
-              <span className="stars">
-                <Star size={13} fill="currentColor" />
-                <Star size={13} fill="currentColor" />
-                <Star size={13} fill="currentColor" />
-                <Star size={13} fill="currentColor" />
-                <Star size={13} fill="currentColor" />
-              </span>
-              <small>
-                <strong>4.9</strong> · 1.200+ tacos felices
-              </small>
-            </div>
           </div>
           <div className="hero__meta">
             <div>
-              <Clock3 size={17} />
+              <Star size={16} fill="currentColor" />
               <span>
-                <strong>15–25 min</strong>
-                <small>Servicio en mesa</small>
+                <strong>4.9 · 1.200+ pedidos</strong>
+                <small>Lo mejor de la zona</small>
               </span>
             </div>
             <div>
-              <Bike size={17} />
+              <Clock3 size={16} />
+              <span>
+                <strong>35–45 min</strong>
+                <small>Entrega a domicilio</small>
+              </span>
+            </div>
+            <div>
+              <Bike size={16} />
               <span>
                 <strong>$6.000</strong>
                 <small>Domicilio Zipaquirá</small>
-              </span>
-            </div>
-            <div>
-              <UtensilsCrossed size={17} />
-              <span>
-                <strong>12 mesas</strong>
-                <small>Salón, terraza y barra</small>
               </span>
             </div>
           </div>
         </div>
 
         <div className="hero__visual">
-          <div className="hero__frame" />
-          <div className="hero__photo">
-            <img
-              src="images/pexels-8448332.jpg"
-              alt="Tacos de birria recién hechos con consomé"
-            />
-            <div className="hero__photo-shade" />
-            <div className="hero__stamp" aria-hidden="true">
-              <span className="hero__stamp-inner">
-                <Flame size={20} />
-                <small>HECHO AL</small>
-                <strong>CARBÓN</strong>
-              </span>
-            </div>
-            <div className="hero__photo-tag">
-              <UtensilsCrossed size={15} />
-              <span>
-                <small>También en mesa</small>
-                <strong>12 mesas · Zipaquirá</strong>
-              </span>
-            </div>
-          </div>
-          <div className="floating-card floating-card--rating">
-            <span className="floating-card__icon">
-              <Star size={16} fill="currentColor" />
-            </span>
-            <span>
-              <strong>4.9 / 5</strong>
-              <small>Lo mejor de la zona</small>
-            </span>
-          </div>
-          <div className="floating-card floating-card--product">
-            <img src="images/pexels-37331926.jpg" alt="" />
-            <span className="floating-card__copy">
-              <small>El más pedido</small>
-              <strong>Taco al Pastor</strong>
-              <em>$16.900</em>
-            </span>
-            <button
-              type="button"
-              className="floating-card__add"
-              onClick={onQuickAdd}
-              aria-label="Agregar Taco al Pastor al pedido"
-            >
-              <Plus size={17} />
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <div className="marquee" aria-hidden="true">
-        <div className="marquee__track">
-          {[0, 1].map((group) => (
-            <div className="marquee__group" key={group}>
-              <span>MASA ARTESANAL</span>
-              <i>✦</i>
-              <span>SALSA DE LA CASA</span>
-              <i>✦</i>
-              <span>CARNE AL CARBÓN</span>
-              <i>✦</i>
-              <span>ENTREGA CALIENTITA</span>
-              <i>✦</i>
-            </div>
-          ))}
+          <img
+            src="images/pexels-8448332.jpg"
+            alt="Tacos de birria recién hechos con consomé"
+            loading="eager"
+            decoding="async"
+            fetchPriority="high"
+          />
+          <span className="hero__tag">
+            <UtensilsCrossed size={14} />
+            Hecho al carbón, todos los días
+          </span>
         </div>
       </div>
     </section>
@@ -611,6 +866,7 @@ function Hero({
 function ActiveOrderBanner({ order, onTrack }: { order: Order; onTrack: () => void }) {
   const active = order.status !== "delivered";
   const dineIn = order.serviceType === "dine_in";
+  const needsVerification = !order.whatsappConfirmedAt && order.status !== "delivered";
   return (
     <div className="active-order-wrap">
       <button type="button" className={`active-order ${dineIn ? "active-order--table" : ""}`} onClick={onTrack}>
@@ -626,26 +882,28 @@ function ActiveOrderBanner({ order, onTrack }: { order: Order; onTrack: () => vo
         <span className="active-order__copy">
           <small>
             Pedido {order.code} · {dineIn ? orderLocation(order) : "a domicilio"} ·{" "}
-            {active ? "en curso" : "completado"}
+            {needsVerification ? "sin verificar por WhatsApp" : active ? "en curso" : "completado"}
           </small>
           <strong>
-            {dineIn
-              ? order.status === "delivered"
-                ? "Tu pedido fue servido en la mesa. ¡Buen provecho!"
-                : order.status === "ready"
-                  ? `Tu pedido sale hacia la ${orderLocation(order)}.`
-                  : `Estamos preparando todo para la ${orderLocation(order)}.`
-              : order.status === "pending"
-                ? "Recibimos tu pedido. Ya entra a cocina."
-                : order.status === "preparing"
-                  ? "Tus tacos están en la cocina."
+            {needsVerification
+              ? "Verifica tu pedido por WhatsApp para validarlo y evitar fraudes."
+              : dineIn
+                ? order.status === "delivered"
+                  ? "Tu pedido fue servido en la mesa. ¡Buen provecho!"
                   : order.status === "ready"
-                    ? "Tu pedido está listo para salir."
-                    : order.status === "picked_up"
-                      ? "Tu domiciliario recogió el pedido."
-                      : order.status === "on_the_way"
-                        ? "Tu pedido va en camino. ¡Ya casi!"
-                        : "Tu pedido fue entregado. ¡Buen provecho!"}
+                    ? `Tu pedido sale hacia la ${orderLocation(order)}.`
+                    : `Estamos preparando todo para la ${orderLocation(order)}.`
+                : order.status === "pending"
+                  ? "Recibimos tu pedido. Ya entra a cocina."
+                  : order.status === "preparing"
+                    ? "Tus tacos están en la cocina."
+                    : order.status === "ready"
+                      ? "Tu pedido está listo para salir."
+                      : order.status === "picked_up"
+                        ? "Tu domiciliario recogió el pedido."
+                        : order.status === "on_the_way"
+                          ? "Tu pedido va en camino. ¡Ya casi!"
+                          : "Tu pedido fue entregado. ¡Buen provecho!"}
           </strong>
         </span>
         <span className="active-order__meta">
@@ -679,8 +937,19 @@ function ProductCard({
       onClick={product.available ? onOpen : undefined}
     >
       <div className="product-card__media">
-        <img src={product.image} alt={product.name} />
-        {product.badge && <span className="product-card__badge">{product.badge}</span>}
+        <img
+          src={product.image}
+          alt={product.name}
+          loading="lazy"
+          decoding="async"
+          onLoad={(event) => {
+            event.currentTarget.classList.add("is-loaded");
+            event.currentTarget.parentElement?.classList.add("media-loaded");
+          }}
+        />
+        {product.badge && (
+          <span className="product-card__badge">{badgeLabel(product.badge)}</span>
+        )}
         {product.spicy > 0 && (
           <span className="product-card__spice" title={`Picante nivel ${product.spicy}`}>
             {Array.from({ length: product.spicy }).map((_, i) => (
@@ -718,12 +987,167 @@ function ProductCard({
   );
 }
 
+function ReviewsSection() {
+  const { state, addReview } = useApp();
+  const { notify } = useToast();
+  const [rating, setRating] = useState(5);
+  const [name, setName] = useState("");
+  const [comment, setComment] = useState("");
+
+  const reviews = [...state.reviews]
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 6);
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (comment.trim().length < 4) {
+      notify("Cuéntanos un poco más para publicar tu reseña.", "info");
+      return;
+    }
+    void addReview({
+      name: name.trim() || "Cliente DomiTacos",
+      rating,
+      comment: comment.trim(),
+    });
+    notify("¡Gracias por compartir tu experiencia!");
+    setName("");
+    setRating(5);
+    setComment("");
+  };
+
+  return (
+    <section className="reviews" aria-label="Reseñas de clientes">
+      <div className="reviews__head">
+        <div>
+          <span className="eyebrow">
+            <span className="eyebrow__line" />
+            Hecho en Zipaquirá
+          </span>
+          <h2>
+            Vecinos que <em>vuelven.</em>
+          </h2>
+        </div>
+        <div className="reviews__score">
+          <span className="stars" aria-hidden="true">
+            {[0, 1, 2, 3, 4].map((star) => (
+              <Star key={star} size={13} fill="currentColor" />
+            ))}
+          </span>
+          <strong>4.9</strong>
+          <small>1.200+ pedidos · Desde 2020</small>
+        </div>
+      </div>
+      <div className="reviews__grid">
+        {reviews.map((review) => {
+          const initials = review.name
+            .split(" ")
+            .map((part) => part[0])
+            .join("")
+            .slice(0, 2)
+            .toUpperCase();
+          return (
+            <article className="review-card" key={review.id}>
+              <div className="review-card__head">
+                <span className="review-card__avatar" aria-hidden="true">
+                  {initials}
+                </span>
+                <span>
+                  <strong>{review.name}</strong>
+                  <small>Zipaquirá</small>
+                </span>
+                <Quote className="review-card__quote" size={18} aria-hidden="true" />
+              </div>
+              <span
+                className="stars"
+                aria-label={`${review.rating} de 5 estrellas`}
+              >
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <Star
+                    key={star}
+                    size={12}
+                    fill={review.rating >= star ? "currentColor" : "none"}
+                  />
+                ))}
+              </span>
+              <p>“{review.comment}”</p>
+              <span className="review-card__tag">
+                <BadgeCheck size={12} />
+                {review.verified ? "Cliente verificado" : "Reseña de la comunidad"}
+              </span>
+            </article>
+          );
+        })}
+      </div>
+
+      <form className="review-form" onSubmit={handleSubmit}>
+        <div className="review-form__head">
+          <span className="review-form__icon" aria-hidden="true">
+            <MessageCircle size={18} />
+          </span>
+          <div>
+            <strong>Déjanos tu reseña</strong>
+            <small>Cuéntanos cómo te fue. Es opcional.</small>
+          </div>
+        </div>
+        <div className="review-form__rating" role="group" aria-label="Calificación">
+          {[1, 2, 3, 4, 5].map((value) => (
+            <button
+              key={value}
+              type="button"
+              className={rating >= value ? "is-active" : ""}
+              onClick={() => setRating(value)}
+              aria-label={`${value} estrellas`}
+              aria-pressed={rating === value}
+            >
+              <Star size={21} fill={rating >= value ? "currentColor" : "none"} />
+            </button>
+          ))}
+        </div>
+        <div className="review-form__fields">
+          <label>
+            <span>Tu nombre</span>
+            <input
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="Opcional"
+              maxLength={60}
+            />
+          </label>
+          <label>
+            <span>Tu reseña</span>
+            <textarea
+              value={comment}
+              onChange={(event) => setComment(event.target.value)}
+              placeholder="¿Qué te gustó de tu pedido?"
+              rows={3}
+              maxLength={280}
+            />
+          </label>
+        </div>
+        <button
+          type="submit"
+          className="btn btn--primary"
+          disabled={!comment.trim()}
+        >
+          Publicar reseña
+          <ArrowRight size={16} />
+        </button>
+        {!comment.trim() && (
+          <small className="review-form__hint">
+            Escribe tu reseña para publicarla.
+          </small>
+        )}
+      </form>
+    </section>
+  );
+}
+
 function StorySection({
   onOrder,
   onQuickAdd,
 }: {
   onOrder: () => void;
-  onQuickAdd: () => void;
+  onQuickAdd: (anchor: HTMLElement) => void;
 }) {
   return (
     <section className="story" id="story">
@@ -731,6 +1155,7 @@ function StorySection({
         <div className="story__quote">
           <span className="eyebrow eyebrow--light">
             <span className="eyebrow__line" />
+            <AgaveIcon size={14} />
             Nuestra cocina
           </span>
           <blockquote>
@@ -748,7 +1173,7 @@ function StorySection({
             </span>
             <span>
               <strong>Mariana & Beto</strong>
-              <small>Cocina · DomiTacos</small>
+              <small>Cocina · DomiTacos · Desde 2020</small>
             </span>
           </div>
           <button type="button" className="btn btn--cream" onClick={onOrder}>
@@ -779,7 +1204,7 @@ function StorySection({
           <button
             type="button"
             className="story__quick-add"
-            onClick={onQuickAdd}
+            onClick={(event) => onQuickAdd(event.currentTarget)}
             aria-label="Agregar Quesabirria al pedido"
           >
             <Plus size={18} />
@@ -826,53 +1251,68 @@ function ProductModal({
         <X size={18} />
       </button>
       <div className="product-modal__media">
-        <img src={product.image} alt={product.name} />
-        {product.badge && <span className="product-card__badge">{product.badge}</span>}
+        <img
+          src={product.image}
+          alt={product.name}
+          decoding="async"
+        />
+        {product.badge && (
+          <span className="product-card__badge">{badgeLabel(product.badge)}</span>
+        )}
         <div className="product-modal__media-note">
           <Flame size={14} />
           Recién hecho para ti
         </div>
       </div>
       <div className="product-modal__body">
-        <span className="product-modal__category">{product.category}</span>
-        <h2>{product.name}</h2>
-        <div className="product-modal__rating">
-          <span className="stars">
-            {[0, 1, 2, 3, 4].map((star) => (
-              <Star key={star} size={13} fill="currentColor" />
-            ))}
-          </span>
-          <span>4.9 · 284 reseñas</span>
-          <span className="dot-sep">·</span>
-          <span>{product.prepTime}</span>
-        </div>
-        <p className="product-modal__description">{product.description}</p>
-        <div className="product-modal__tags">
-          <span>
-            <Leaf size={13} /> Masa artesanal
-          </span>
-          <span>
-            <ChefHat size={13} /> Hecho al momento
-          </span>
-          <span>
-            <UtensilsCrossed size={13} /> Mesa o domicilio
-          </span>
-          {product.spicy > 0 && (
-            <span>
-              <Flame size={13} /> Picante {product.spicy === 1 ? "suave" : product.spicy === 2 ? "medio" : "alto"}
+        <div className="product-modal__content">
+          <span className="product-modal__category">{product.category}</span>
+          <h2>{product.name}</h2>
+          <div className="product-modal__rating">
+            <span className="stars">
+              {[0, 1, 2, 3, 4].map((star) => (
+                <Star key={star} size={13} fill="currentColor" />
+              ))}
             </span>
-          )}
-        </div>
+            <span>4.9 · 284 reseñas</span>
+            <span className="dot-sep">·</span>
+            <span>{product.prepTime}</span>
+          </div>
+          <p className="product-modal__description">{product.description}</p>
+          <div className="product-modal__tags">
+            <span>
+              <MaizeIcon size={13} /> Masa artesanal
+            </span>
+            <span>
+              <ChefHat size={13} /> Hecho al momento
+            </span>
+            <span>
+              <UtensilsCrossed size={13} /> Mesa o domicilio
+            </span>
+            {product.spicy > 0 && (
+              <span>
+                <ChileIcon size={13} /> Picante {product.spicy === 1 ? "suave" : product.spicy === 2 ? "medio" : "alto"}
+              </span>
+            )}
+          </div>
 
-        <label className="notes-field">
-          <span>¿Alguna observación?</span>
-          <textarea
-            value={notes}
-            onChange={(event) => setNotes(event.target.value)}
-            placeholder="Ej. sin cebolla, salsa aparte, tortilla bien dorada..."
-            rows={3}
-          />
-        </label>
+          <p className="product-modal__allergens">
+            <ShieldCheck size={13} />
+            Puede contener maíz, lácteos y cebolla. Si tienes una alergia, déjanos una
+            nota.
+          </p>
+
+          <label className="notes-field">
+            <span>¿Alguna observación?</span>
+            <textarea
+              value={notes}
+              onChange={(event) => setNotes(event.target.value)}
+              placeholder="Ej. sin cebolla, salsa aparte, tortilla bien dorada..."
+              rows={3}
+              maxLength={180}
+            />
+          </label>
+        </div>
 
         <div className="product-modal__actions">
           <div className="quantity-stepper quantity-stepper--lg">
@@ -906,6 +1346,88 @@ function ProductModal({
   );
 }
 
+function LineNotesEditor({
+  notes,
+  compact = false,
+  onSave,
+}: {
+  notes: string;
+  compact?: boolean;
+  onSave: (nextNotes: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(notes);
+
+  useEffect(() => {
+    if (!editing) setDraft(notes);
+  }, [notes, editing]);
+
+  const save = () => {
+    onSave(draft.trim());
+    setEditing(false);
+  };
+
+  const cancel = () => {
+    setDraft(notes);
+    setEditing(false);
+  };
+
+  if (editing) {
+    return (
+      <div className={`line-note-editor ${compact ? "line-note-editor--compact" : ""}`}>
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder="Ej. sin cebolla, salsa aparte..."
+          rows={2}
+          maxLength={180}
+          autoFocus
+          aria-label="Observaciones del producto"
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              save();
+            }
+            if (event.key === "Escape") cancel();
+          }}
+        />
+        <div className="line-note-editor__actions">
+          <button type="button" className="line-note-editor__save" onClick={save}>
+            <Check size={12} />
+            Guardar
+          </button>
+          <button type="button" className="line-note-editor__cancel" onClick={cancel}>
+            Cancelar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (notes) {
+    return (
+      <p className={`cart-line__notes ${compact ? "cart-line__notes--compact" : ""}`}>
+        <MessageCircle size={11} />
+        <span>{notes}</span>
+        <button type="button" className="line-note-edit" onClick={() => setEditing(true)}>
+          Editar
+        </button>
+      </p>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className={`line-note-add ${compact ? "line-note-add--compact" : ""}`}
+      onClick={() => setEditing(true)}
+    >
+      <MessageCircle size={11} />
+      Agregar observación
+    </button>
+  );
+}
+
 function CartDrawer({
   open,
   onClose,
@@ -917,7 +1439,7 @@ function CartDrawer({
   onCheckout: () => void;
   onMenu: () => void;
 }) {
-  const { state, setCartQuantity, removeCartLine, setServiceMode } = useApp();
+  const { state, setCartQuantity, setCartLineNotes, removeCartLine } = useApp();
   const lines = state.cart
     .map((line) => {
       const product = state.products.find((item) => item.id === line.productId);
@@ -925,8 +1447,8 @@ function CartDrawer({
     })
     .filter((line): line is CartLine & { product: Product } => line !== null);
   const subtotal = lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0);
-  const dineIn = state.customer.serviceType === "dine_in";
-  const deliveryFee = dineIn || subtotal === 0 ? 0 : DELIVERY_FEE;
+  // El panel del cliente trabaja solo con domicilios.
+  const deliveryFee = subtotal === 0 ? 0 : DELIVERY_FEE;
 
   return (
     <Modal
@@ -953,31 +1475,6 @@ function CartDrawer({
         </button>
       </div>
 
-      <div className="cart-service" aria-label="Elige cómo quieres tu pedido">
-        <button
-          type="button"
-          className={!dineIn ? "is-active" : ""}
-          onClick={() => setServiceMode("delivery")}
-        >
-          <Bike size={16} />
-          <span>
-            <strong>A domicilio</strong>
-            <small>35–45 min · {money(DELIVERY_FEE)}</small>
-          </span>
-        </button>
-        <button
-          type="button"
-          className={dineIn ? "is-active" : ""}
-          onClick={() => setServiceMode("dine_in")}
-        >
-          <UtensilsCrossed size={16} />
-          <span>
-            <strong>En el local</strong>
-            <small>Te servimos en tu mesa</small>
-          </span>
-        </button>
-      </div>
-
       {lines.length === 0 ? (
         <div className="cart-empty">
           <span className="cart-empty__icon">
@@ -992,35 +1489,28 @@ function CartDrawer({
         </div>
       ) : (
         <>
-          {dineIn ? (
-            <div className="free-shipping free-shipping--table">
-              <div className="free-shipping__top">
-                <span>
-                  <UtensilsCrossed size={14} />
-                  Servicio en mesa sin costo
-                </span>
-                <small>Elige tu mesa al pagar</small>
-              </div>
+          <div className="free-shipping free-shipping--fee">
+            <div className="free-shipping__top">
+              <span>
+                <Bike size={14} />
+                Domicilio Zipaquirá
+              </span>
+              <strong>{money(DELIVERY_FEE)}</strong>
             </div>
-          ) : (
-            <div className="free-shipping free-shipping--fee">
-              <div className="free-shipping__top">
-                <span>
-                  <Bike size={14} />
-                  Domicilio Zipaquirá
-                </span>
-                <strong>{money(DELIVERY_FEE)}</strong>
-              </div>
-              <p className="free-shipping__hint">
-                Costo fijo de domicilio · Se suma al total del pedido
-              </p>
-            </div>
-          )}
+            <p className="free-shipping__hint">
+              Costo fijo de domicilio · Se suma al total del pedido
+            </p>
+          </div>
 
           <div className="cart-lines">
             {lines.map((line) => (
               <div className="cart-line" key={`${line.productId}-${line.notes}`}>
-                <img src={line.product.image} alt={line.product.name} />
+                <img
+                  src={line.product.image}
+                  alt={line.product.name}
+                  loading="lazy"
+                  decoding="async"
+                />
                 <div className="cart-line__body">
                   <div className="cart-line__top">
                     <span>
@@ -1036,11 +1526,12 @@ function CartDrawer({
                       <Trash2 size={14} />
                     </button>
                   </div>
-                  {line.notes && (
-                    <p className="cart-line__notes">
-                      <MessageCircle size={11} /> {line.notes}
-                    </p>
-                  )}
+                  <LineNotesEditor
+                    notes={line.notes}
+                    onSave={(nextNotes) =>
+                      setCartLineNotes(line.productId, line.notes, nextNotes)
+                    }
+                  />
                   <div className="cart-line__bottom">
                     <div className="quantity-stepper">
                       <button
@@ -1076,25 +1567,25 @@ function CartDrawer({
                 </div>
               </div>
             ))}
-          </div>
 
-          <div className="cart-suggestion">
-            <span className="cart-suggestion__icon">
-              <Sparkles size={16} />
-            </span>
-            <span>
-              <small>Completa el antojo</small>
-              <strong>Agrega una horchata bien fría</strong>
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                const horchata = state.products.find((p) => p.id === "horchata");
-                if (horchata) setCartQuantity("horchata", 1);
-              }}
-            >
-              + $8.900
-            </button>
+            <div className="cart-suggestion">
+              <span className="cart-suggestion__icon">
+                <Sparkles size={16} />
+              </span>
+              <span>
+                <small>Completa el antojo</small>
+                <strong>Agrega una horchata bien fría</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const horchata = state.products.find((p) => p.id === "horchata");
+                  if (horchata) setCartQuantity("horchata", 1);
+                }}
+              >
+                + $8.900
+              </button>
+            </div>
           </div>
 
           <div className="cart-summary">
@@ -1103,16 +1594,15 @@ function CartDrawer({
               <strong>{money(subtotal)}</strong>
             </div>
             <div>
-              <span>{dineIn ? "Servicio en mesa" : "Domicilio"}</span>
-              <strong>{dineIn ? "Incluido" : money(deliveryFee)}</strong>
+              <span>Domicilio</span>
+              <strong>{money(deliveryFee)}</strong>
             </div>
             <div className="cart-summary__total">
               <span>Total</span>
               <strong>{money(subtotal + deliveryFee)}</strong>
             </div>
             <p>
-              <Clock3 size={13} />{" "}
-              {dineIn ? "Listo en 15–25 min en tu mesa" : "Llega en 35–45 min"} · Pago 100% seguro
+              <Clock3 size={13} /> Llega en 35–45 min · Pago al recibir
             </p>
             <button type="button" className="btn btn--primary btn--lg btn--full" onClick={onCheckout}>
               Ir a pagar
@@ -1128,50 +1618,27 @@ function CartDrawer({
   );
 }
 
-function TablePicker({
-  value,
-  occupied,
-  onChange,
-}: {
-  value?: number;
-  occupied: Array<number | undefined>;
-  onChange: (number: number) => void;
-}) {
-  const zones = ["Salón", "Terraza", "Barra"] as const;
-  return (
-    <div className="table-picker">
-      {zones.map((zone) => (
-        <div className="table-picker__zone" key={zone}>
-          <div className="table-picker__legend">
-            <strong>{zone}</strong>
-            <span>
-              {TABLES.filter((table) => table.zone === zone).length} mesas
-            </span>
-          </div>
-          <div className="table-picker__grid">
-            {TABLES.filter((table) => table.zone === zone).map((table) => {
-              const isOccupied = occupied.includes(table.number) && value !== table.number;
-              return (
-                <button
-                  key={table.number}
-                  type="button"
-                  className={`table-chip ${value === table.number ? "is-active" : ""} ${isOccupied ? "is-occupied" : ""}`}
-                  onClick={() => onChange(table.number)}
-                  aria-pressed={value === table.number}
-                >
-                  <span className="table-chip__number">{table.number}</span>
-                  <span className="table-chip__seats">
-                    <Users size={10} /> {table.seats}
-                  </span>
-                  {isOccupied && <span className="table-chip__tag">Ocupada</span>}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
+function placeOrderErrorMessage(error: unknown): string {
+  const message =
+    error instanceof Error
+      ? error.message
+      : "No se pudo conectar con la base de datos.";
+  if (/enum payment_method|invalid input value for enum/i.test(message)) {
+    return "El método de pago elegido aún no está habilitado en la base de datos. Elige Efectivo o pide al equipo que active los demás métodos.";
+  }
+  if (/Se requiere una sesión|anonymous|acceso anónimo/i.test(message)) {
+    return "Tu sesión de cliente no está activa. Recarga la página e inténtalo de nuevo.";
+  }
+  if (/Producto no disponible|no tiene productos/i.test(message)) {
+    return "Uno de los productos ya no está disponible. Revisa tu pedido e inténtalo de nuevo.";
+  }
+  if (/row-level security|permission denied|42501/i.test(message)) {
+    return "La base de datos rechazó el pedido por permisos. Avisa al equipo para revisar la configuración.";
+  }
+  if (/Failed to fetch|network|fetch/i.test(message)) {
+    return "No pudimos conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.";
+  }
+  return `No pudimos registrar el pedido: ${message}`;
 }
 
 function CheckoutFlow({
@@ -1185,27 +1652,99 @@ function CheckoutFlow({
   onTrack: () => void;
   onHome: () => void;
 }) {
-  const { state, placeOrder, setServiceMode } = useApp();
+  const { state, storeInfo, placeOrder, setCartLineNotes } = useApp();
   const { notify } = useToast();
   const [step, setStep] = useState<1 | 2>(1);
   const [details, setDetails] = useState<CustomerDetails>(state.customer);
-  const [payment, setPayment] = useState<PaymentMethod>("card");
+  const [payment, setPayment] = useState<PaymentMethod>("cash");
+  const [tipPercent, setTipPercent] = useState(0);
+  const [deliveryMode, setDeliveryMode] = useState<"asap" | "scheduled">("asap");
+  const [scheduledTime, setScheduledTime] = useState("19:00");
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
+  const submittingRef = useRef(false);
   const [successOrder, setSuccessOrder] = useState<Order | null>(null);
-  const [card, setCard] = useState({
-    number: "4242 4242 4242 4242",
-    expiry: "12/29",
-    cvv: "123",
-  });
+  const [skippedVerification, setSkippedVerification] = useState(false);
+  const [verifyNudge, setVerifyNudge] = useState(0);
+  const [summaryOpen, setSummaryOpen] = useState(() =>
+    window.matchMedia("(min-width: 761px)").matches,
+  );
+  const liveSuccessOrder = successOrder
+    ? state.orders.find((item) => item.id === successOrder.id) ?? successOrder
+    : null;
+  const successConfirmed = Boolean(
+    liveSuccessOrder &&
+      isWhatsappConfirmationVerified({
+        confirmedAt: liveSuccessOrder.whatsappConfirmedAt,
+        confirmedBy: liveSuccessOrder.whatsappConfirmedBy,
+      }),
+  );
+  const needsWhatsAppConfirmation = Boolean(
+    successOrder && !successConfirmed && !skippedVerification,
+  );
+
+  const requireWhatsAppConfirmation = (
+    message = "Confirma tu pedido por WhatsApp para continuar",
+  ) => {
+    if (needsWhatsAppConfirmation) {
+      notify(message, "info");
+      setVerifyNudge((value) => value + 1);
+      return false;
+    }
+    return true;
+  };
+
+  const guardedClose = () => {
+    if (requireWhatsAppConfirmation("Verifica tu pedido por WhatsApp antes de cerrar")) {
+      onClose();
+    }
+  };
+
+  const guardedHome = () => {
+    if (requireWhatsAppConfirmation("Verifica tu pedido por WhatsApp antes de salir")) {
+      onHome();
+    }
+  };
+
+  const guardedTrack = () => {
+    if (requireWhatsAppConfirmation("Verifica tu pedido por WhatsApp antes de continuar")) {
+      onTrack();
+    }
+  };
+
+  const skipVerification = () => {
+    // El pedido queda guardado como pendiente de verificación y seguirá
+    // mostrando el aviso en el seguimiento para completarlo después.
+    // Los botones inferiores se habilitan, pero el modal permanece abierto
+    // para que el cliente decida cómo continuar.
+    setSkippedVerification(true);
+    notify(
+      "Pedido sin verificar. El equipo lo revisará antes de prepararlo.",
+      "info",
+    );
+  };
 
   useEffect(() => {
     if (open) {
       setStep(1);
-      setDetails(state.customer);
+      setDetails({
+        ...state.customer,
+        serviceType: "delivery",
+        tableNumber: undefined,
+        tableZone: undefined,
+        paymentNotes: "",
+      });
+      setPayment("cash");
       setErrors({});
       setLoading(false);
+      submittingRef.current = false;
       setSuccessOrder(null);
+      setSkippedVerification(false);
+      setVerifyNudge(0);
+      setSummaryOpen(window.matchMedia("(min-width: 761px)").matches);
+      setTipPercent(0);
+      setDeliveryMode("asap");
+      setScheduledTime("19:00");
     }
     // Only reset when the checkout is opened, not on every cart change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1218,76 +1757,123 @@ function CheckoutFlow({
     })
     .filter((line): line is CartLine & { product: Product } => line !== null);
   const subtotal = lines.reduce((sum, line) => sum + line.product.price * line.quantity, 0);
-  const dineIn = details.serviceType === "dine_in";
-  const deliveryFee = dineIn || subtotal === 0 ? 0 : DELIVERY_FEE;
-  const total = subtotal + deliveryFee;
-
-  const changeService = (serviceType: CustomerDetails["serviceType"]) => {
-    setServiceMode(serviceType);
-    setDetails((prev) => {
-      const tableNumber = prev.tableNumber ?? 7;
-      return {
-        ...prev,
-        serviceType,
-        tableNumber,
-        tableZone: tableZone(tableNumber),
-      };
-    });
-  };
+  // El cliente solo puede pedir a domicilio.
+  const deliveryFee = subtotal === 0 ? 0 : DELIVERY_FEE;
+  const tipAmount = Math.round((subtotal * tipPercent) / 100);
+  const total = subtotal + deliveryFee + tipAmount;
 
   const validateDetails = () => {
     const next: Record<string, string> = {};
     if (details.name.trim().length < 3) next.name = "Cuéntanos a nombre de quién va el pedido.";
     if (details.phone.replace(/\D/g, "").length < 7)
-      next.phone = "Necesitamos un teléfono para avisarte.";
-    if (dineIn) {
-      if (!details.tableNumber) next.tableNumber = "Elige la mesa donde te van a servir.";
-    } else if (details.address.trim().length < 8) {
-      next.address = "Agrega una dirección completa para llegar sin problemas.";
+      next.phone = "El teléfono es obligatorio para llamarte si hay algún problema.";
+    const address = details.address.trim();
+    if (address.length < 8) {
+      next.address =
+        "Escribe la dirección completa: calle o carrera, número y barrio.";
+    } else if (!/\d/.test(address)) {
+      next.address = "Incluye el número de la dirección. Ej: Calle 4 # 6-12.";
+    } else if (
+      !/(calle|cll|carrera|cra|avenida|av\.?|diagonal|transversal|autopista|km|manzana|mz|barrio|vereda|centro)/i.test(
+        address,
+      )
+    ) {
+      next.address =
+        "Indica si es calle, carrera, avenida o barrio. Ej: Calle 4 # 6-12, Centro.";
     }
     setErrors(next);
     return Object.keys(next).length === 0;
   };
 
-  const handleSubmit = (event: FormEvent) => {
+  const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (loading || submittingRef.current) return;
+
     if (step === 1) {
       if (validateDetails()) setStep(2);
       return;
     }
-    if (payment === "card" && (!card.number || !card.expiry || !card.cvv)) {
-      notify("Completa los datos de la tarjeta de prueba", "error");
+
+    if (!lines.length) {
+      notify("Tu pedido está vacío. Agrega productos antes de confirmar.", "error");
       return;
     }
+
+    // Se vuelve a validar antes de enviar: si el cliente editó sus datos y
+    // volvió al pago, no se crea un pedido incompleto.
+    if (!validateDetails()) {
+      setStep(1);
+      notify("Revisa los datos obligatorios para continuar.", "error");
+      return;
+    }
+
+    // Evita pedidos duplicados por doble clic o doble envío del formulario.
+    submittingRef.current = true;
     setLoading(true);
-    window.setTimeout(() => {
-      const created = placeOrder(details, payment);
-      setLoading(false);
+
+    const deliveryNote =
+      deliveryMode === "scheduled" && scheduledTime
+        ? `Entrega programada ${scheduledTime}${details.addressNotes ? ` · ${details.addressNotes}` : ""}`
+        : details.addressNotes;
+
+    const address = details.address.trim();
+    const addressWithCity = /zipaquir/i.test(address)
+      ? address
+      : `${address}, ${storeInfo.city}`;
+
+    try {
+      const created = await placeOrder(
+        {
+          ...details,
+          serviceType: "delivery",
+          address: addressWithCity,
+          tableNumber: undefined,
+          tableZone: undefined,
+          addressNotes: deliveryNote,
+        },
+        payment,
+        tipAmount,
+      );
       if (created) {
         setSuccessOrder(created);
-        notify("¡Pedido confirmado! Ya está en cocina");
+        notify("Pedido registrado. Verifícalo por WhatsApp para validarlo", "info");
       } else {
-        notify("Tu carrito está vacío", "error");
+        notify(
+          "No pudimos registrar el pedido. Revisa tu carrito e inténtalo de nuevo.",
+          "error",
+        );
       }
-    }, 850);
+    } catch (error) {
+      notify(placeOrderErrorMessage(error), "error");
+    } finally {
+      submittingRef.current = false;
+      setLoading(false);
+    }
   };
 
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={guardedClose}
       position="full"
       className="checkout-modal"
       label="Cerrar checkout"
     >
       <div className="checkout-topbar">
-        <Brand />
+        <button
+          type="button"
+          className="brand-button"
+          onClick={successOrder ? guardedHome : onHome}
+          aria-label="Ir al inicio"
+        >
+          <Brand />
+        </button>
         <div className="checkout-steps">
           {!successOrder && (
             <>
               <span className={step === 1 ? "is-current" : "is-done"}>
                 <i>{step > 1 ? <Check size={11} /> : "1"}</i>
-                {dineIn ? "Mesa" : "Entrega"}
+                Entrega
               </span>
               <span className="checkout-steps__line" />
               <span className={step === 2 ? "is-current" : ""}>
@@ -1301,60 +1887,75 @@ function CheckoutFlow({
               <i>
                 <Check size={11} />
               </i>
-              Confirmado
+              {successConfirmed ? "Confirmado" : "Recibido"}
             </span>
           )}
         </div>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Cerrar checkout">
+        <button type="button" className="icon-button" onClick={guardedClose} aria-label="Cerrar checkout">
           <X size={19} />
         </button>
       </div>
 
       {successOrder ? (
-        <OrderSuccess order={successOrder} onTrack={onTrack} onHome={onHome} />
+        <OrderSuccess
+          order={successOrder}
+          nudge={verifyNudge}
+          skipped={skippedVerification}
+          onTrack={guardedTrack}
+          onHome={guardedHome}
+          onSkip={skipVerification}
+        />
       ) : (
-        <form className="checkout-body" onSubmit={handleSubmit}>
+        <form className="checkout-body" onSubmit={handleSubmit} aria-busy={loading}>
           <div className="checkout-main">
             <button type="button" className="back-link" onClick={step === 1 ? onClose : () => setStep(1)}>
               <ArrowLeft size={15} />
-              {step === 1 ? "Volver al menú" : dineIn ? "Datos de la mesa" : "Datos de entrega"}
+              {step === 1 ? "Volver al menú" : "Datos de entrega"}
             </button>
 
             {step === 1 ? (
               <div className="checkout-section">
                 <span className="eyebrow eyebrow--small">Paso 1 de 2</span>
-                <h1>{dineIn ? "¿En qué mesa te atendemos?" : "¿A dónde llevamos el antojo?"}</h1>
+                <h1>¿A dónde llevamos el antojo?</h1>
                 <p className="checkout-section__lede">
-                  {dineIn
-                    ? "Dinos tu mesa y a nombre de quién va el pedido. Nuestro equipo te lo lleva recién hecho al salón, la terraza o la barra."
-                    : "Usaremos estos datos para coordinar tu entrega. Tú decides si quieres recibir el pedido en la puerta o en portería."}
+                  Usaremos estos datos para coordinar tu entrega a domicilio. Tú decides
+                  si quieres recibir el pedido en la puerta o en portería.
                 </p>
 
-                <div className="service-choice" role="group" aria-label="Tipo de servicio">
-                  <button
-                    type="button"
-                    className={`service-choice__card ${!dineIn ? "is-active" : ""}`}
-                    onClick={() => changeService("delivery")}
-                  >
-                    <span className="service-choice__icon"><Bike size={21} /></span>
-                    <span>
-                      <strong>A domicilio</strong>
-                      <small>35–45 min · {money(DELIVERY_FEE)}</small>
-                    </span>
-                    <span className="radio-mark"><i /></span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`service-choice__card ${dineIn ? "is-active" : ""}`}
-                    onClick={() => changeService("dine_in")}
-                  >
-                    <span className="service-choice__icon service-choice__icon--table"><UtensilsCrossed size={21} /></span>
-                    <span>
-                      <strong>En el local</strong>
-                      <small>Servicio a la mesa · 15–25 min</small>
-                    </span>
-                    <span className="radio-mark"><i /></span>
-                  </button>
+                <div className="delivery-window">
+                    <div className="delivery-window__copy">
+                      <span>¿Cuándo lo quieres?</span>
+                      <small>Elige lo antes posible o programa tu entrega.</small>
+                    </div>
+                    <div className="delivery-window__options">
+                      <button
+                        type="button"
+                        className={deliveryMode === "asap" ? "is-active" : ""}
+                        onClick={() => setDeliveryMode("asap")}
+                        aria-pressed={deliveryMode === "asap"}
+                      >
+                        Lo antes posible
+                      </button>
+                      <button
+                        type="button"
+                        className={deliveryMode === "scheduled" ? "is-active" : ""}
+                        onClick={() => setDeliveryMode("scheduled")}
+                        aria-pressed={deliveryMode === "scheduled"}
+                      >
+                        Programar
+                      </button>
+                    </div>
+                    {deliveryMode === "scheduled" && (
+                      <label className="delivery-window__time">
+                        <Clock3 size={14} />
+                        <input
+                          type="time"
+                          value={scheduledTime}
+                          onChange={(event) => setScheduledTime(event.target.value)}
+                          aria-label="Hora de entrega"
+                        />
+                      </label>
+                    )}
                 </div>
 
                 <div className="form-grid">
@@ -1371,7 +1972,9 @@ function CheckoutFlow({
                     {errors.name && <small>{errors.name}</small>}
                   </label>
                   <label className={`form-field ${errors.phone ? "has-error" : ""}`}>
-                    <span>Teléfono</span>
+                    <span>
+                      Teléfono <em>Obligatorio</em>
+                    </span>
                     <input
                       value={details.phone}
                       onChange={(event) =>
@@ -1380,83 +1983,79 @@ function CheckoutFlow({
                       placeholder="Ej. 312 456 7890"
                       inputMode="tel"
                       autoComplete="tel"
+                      required
                     />
-                    {errors.phone && <small>{errors.phone}</small>}
+                    {errors.phone ? (
+                      <small>{errors.phone}</small>
+                    ) : (
+                      <small className="field-hint">
+                        Lo usamos para llamarte si hay algún problema con la entrega.
+                      </small>
+                    )}
                   </label>
 
-                  {dineIn ? (
-                    <div className="form-field form-field--wide">
-                      <span>Elige tu mesa</span>
-                      <TablePicker
-                        value={details.tableNumber}
-                        occupied={state.orders
-                          .filter((order) => order.serviceType === "dine_in" && order.status !== "delivered")
-                          .map((order) => order.tableNumber)}
-                        onChange={(number) =>
-                          setDetails((prev) => ({
-                            ...prev,
-                            tableNumber: number,
-                            tableZone: tableZone(number),
-                          }))
+                  <label className={`form-field form-field--wide ${errors.address ? "has-error" : ""}`}>
+                    <span>Dirección de entrega</span>
+                    <div className="input-with-icon">
+                      <MapPin size={16} />
+                      <input
+                        value={details.address}
+                        onChange={(event) =>
+                          setDetails((prev) => ({ ...prev, address: event.target.value }))
                         }
+                        placeholder="Ej. Calle 4 # 6-12, Centro"
+                        autoComplete="street-address"
+                        list="direcciones-zipa"
+                        required
                       />
-                      {errors.tableNumber && <small className="field-error">{errors.tableNumber}</small>}
                     </div>
-                  ) : (
-                    <>
-                      <label className={`form-field form-field--wide ${errors.address ? "has-error" : ""}`}>
-                        <span>Dirección de entrega</span>
-                        <div className="input-with-icon">
-                          <MapPin size={16} />
-                          <input
-                            value={details.address}
-                            onChange={(event) =>
-                              setDetails((prev) => ({ ...prev, address: event.target.value }))
-                            }
-                            placeholder="Calle, número, apartamento"
-                            autoComplete="street-address"
-                          />
-                        </div>
-                        {errors.address && <small>{errors.address}</small>}
-                      </label>
-                      <label className="form-field form-field--wide">
-                        <span>
-                          Indicaciones para el domiciliario <em>Opcional</em>
-                        </span>
-                        <textarea
-                          value={details.addressNotes}
-                          onChange={(event) =>
-                            setDetails((prev) => ({ ...prev, addressNotes: event.target.value }))
-                          }
-                          placeholder="Torre, apartamento, punto de referencia..."
-                          rows={3}
-                        />
-                      </label>
-                    </>
-                  )}
+                    {errors.address ? (
+                      <small>{errors.address}</small>
+                    ) : (
+                      <small className="field-hint">
+                        Escribe calle o carrera, número y barrio. Así Maps y Waze
+                        llegarán a la dirección correcta.
+                      </small>
+                    )}
+                  </label>
+                  <datalist id="direcciones-zipa">
+                    <option value="Calle 4 # 6-12, Centro" />
+                    <option value="Carrera 9 # 12-40, La Pradera" />
+                    <option value="Calle 15 # 8-21, Barrio El Prado" />
+                    <option value="Carrera 6 # 4-33, Terraza" />
+                  </datalist>
+                  <label className="form-field form-field--wide">
+                    <span>
+                      Indicaciones para el domiciliario <em>Opcional</em>
+                    </span>
+                    <textarea
+                      value={details.addressNotes}
+                      onChange={(event) =>
+                        setDetails((prev) => ({ ...prev, addressNotes: event.target.value }))
+                      }
+                      placeholder="Torre, apartamento, punto de referencia..."
+                      rows={3}
+                    />
+                  </label>
                 </div>
 
-                {dineIn ? (
-                  <div className="delivery-note delivery-note--table">
-                    <span className="delivery-note__icon">
-                      <UtensilsCrossed size={19} />
-                    </span>
-                    <span>
-                      <strong>Te servimos en la mesa {details.tableNumber ?? 7} · {tableZone(details.tableNumber ?? 7)}</strong>
-                      <small>Sin costo de domicilio. El taquero verá tu número de mesa en cocina.</small>
-                    </span>
-                  </div>
-                ) : (
-                  <div className="delivery-note">
-                    <span className="delivery-note__icon">
-                      <Bike size={19} />
-                    </span>
-                    <span>
-                      <strong>Entrega estimada: 35–45 min</strong>
-                      <small>Domicilio {money(DELIVERY_FEE)} · Preparamos todo al momento.</small>
-                    </span>
-                  </div>
-                )}
+                <div className="delivery-note">
+                  <span className="delivery-note__icon">
+                    <Bike size={19} />
+                  </span>
+                  <span>
+                    <strong>
+                      {deliveryMode === "scheduled"
+                        ? `Entrega programada para ${scheduledTime}`
+                        : "Entrega estimada: 35–45 min"}
+                    </strong>
+                    <small>
+                      {deliveryMode === "scheduled"
+                        ? "Coordinaremos tu pedido para esa franja."
+                        : `Domicilio ${money(DELIVERY_FEE)} · Preparamos todo al momento.`}
+                    </small>
+                  </span>
+                </div>
 
                 <button type="submit" className="btn btn--primary btn--lg btn--full checkout-continue">
                   Continuar al pago
@@ -1468,109 +2067,105 @@ function CheckoutFlow({
                 <span className="eyebrow eyebrow--small">Paso 2 de 2</span>
                 <h1>Así quieres pagar</h1>
                 <p className="checkout-section__lede">
-                  Elige tu método. En esta demo no se realiza ningún cobro real.
+                  Elige cómo pagarás cuando recibas tu pedido. No hacemos cobros ahora ni
+                  abrimos pasarelas externas.
                 </p>
 
-                <div className="payment-options">
-                  <button
-                    type="button"
-                    className={`payment-option ${payment === "card" ? "is-active" : ""}`}
-                    onClick={() => setPayment("card")}
-                  >
-                    <span className="payment-option__icon">
-                      <CreditCard size={20} />
-                    </span>
-                    <span>
-                      <strong>Tarjeta débito / crédito</strong>
-                      <small>Pago seguro e inmediato</small>
-                    </span>
-                    <span className="radio-mark">
-                      <i />
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`payment-option ${payment === "cash" ? "is-active" : ""}`}
-                    onClick={() => setPayment("cash")}
-                  >
-                    <span className="payment-option__icon">
-                      <Banknote size={20} />
-                    </span>
-                    <span>
-                      <strong>Efectivo {dineIn ? "en caja al terminar" : "contra entrega"}</strong>
-                      <small>{dineIn ? "Paga en caja cuando quieras" : "Paga cuando recibas el pedido"}</small>
-                    </span>
-                    <span className="radio-mark">
-                      <i />
-                    </span>
-                  </button>
+                <div
+                  className="payment-options"
+                  role="radiogroup"
+                  aria-label="Método de pago al recibir"
+                >
+                  {paymentMethodOptions.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={payment === option.id}
+                      className={`payment-option ${payment === option.id ? "is-active" : ""}`}
+                      onClick={() => setPayment(option.id)}
+                    >
+                      <span className="payment-option__icon">{option.icon}</span>
+                      <span>
+                        <strong>{option.title}</strong>
+                        <small>{option.detail}</small>
+                      </span>
+                      <span className="radio-mark">
+                        <i />
+                      </span>
+                    </button>
+                  ))}
                 </div>
 
-                {payment === "card" ? (
-                  <div className="card-form">
-                    <label className="form-field">
-                      <span>Número de tarjeta</span>
-                      <div className="input-with-icon">
-                        <CreditCard size={16} />
-                        <input
-                          value={card.number}
-                          onChange={(event) => setCard((prev) => ({ ...prev, number: event.target.value }))}
-                          inputMode="numeric"
-                          placeholder="0000 0000 0000 0000"
-                        />
-                      </div>
-                    </label>
-                    <div className="form-grid">
-                      <label className="form-field">
-                        <span>Vencimiento</span>
-                        <input
-                          value={card.expiry}
-                          onChange={(event) => setCard((prev) => ({ ...prev, expiry: event.target.value }))}
-                          placeholder="MM/AA"
-                        />
-                      </label>
-                      <label className="form-field">
-                        <span>CVV</span>
-                        <input
-                          value={card.cvv}
-                          onChange={(event) => setCard((prev) => ({ ...prev, cvv: event.target.value }))}
-                          inputMode="numeric"
-                          placeholder="123"
-                        />
-                      </label>
-                    </div>
-                    <div className="card-form__note">
-                      <ShieldCheck size={14} />
-                      Pago cifrado de prueba · Usa los datos precargados
-                    </div>
+                <div className="payment-receipt-note">
+                  <span className="payment-receipt-note__icon">
+                    <Banknote size={20} />
+                  </span>
+                  <div>
+                    <strong>Pago al recibir</strong>
+                    <p>
+                      No se hace ningún cobro ahora. El domiciliario o mesero confirmará
+                      el pago con el método que elegiste al entregarte el pedido.
+                    </p>
                   </div>
-                ) : (
-                  <div className="cash-note">
-                    <Banknote size={22} />
-                    <div>
-                      <strong>{dineIn ? "Paga en caja cuando termines" : "Ten listo el valor exacto si puedes"}</strong>
-                      <p>
-                        {dineIn
-                          ? "Puedes disfrutar tranquilo y pagar al final en la caja del local."
-                          : "Nuestro domiciliario llevará cambio, pero nos ayudas a agilizar la entrega."}{" "}
-                        Total: <b>{money(total)}</b>.
-                      </p>
-                    </div>
+                </div>
+
+                <label className="checkout-payment-notes">
+                  <span>
+                    Notas para tu pedido <em>Opcional</em>
+                  </span>
+                  <textarea
+                    value={details.paymentNotes ?? ""}
+                    onChange={(event) =>
+                      setDetails((prev) => ({
+                        ...prev,
+                        paymentNotes: event.target.value,
+                      }))
+                    }
+                    placeholder="Ej. pagaré con Nequi al recibir, dejar en portería..."
+                    rows={2}
+                    maxLength={240}
+                  />
+                </label>
+
+                <div className="checkout-tip">
+                  <div className="checkout-tip__head">
+                    <span>
+                      <strong>Propina para el equipo</strong>
+                      <small>Opcional · Se suma al total</small>
+                    </span>
+                    <strong>
+                      {tipAmount > 0
+                        ? `${tipPercent}% · ${money(tipAmount)}`
+                        : "Sin propina"}
+                    </strong>
                   </div>
-                )}
+                  <div
+                    className="checkout-tip__options"
+                    role="group"
+                    aria-label="Propina para el equipo"
+                  >
+                    {[0, 10, 15, 20].map((percent) => (
+                      <button
+                        key={percent}
+                        type="button"
+                        className={tipPercent === percent ? "is-active" : ""}
+                        onClick={() => setTipPercent(percent)}
+                        aria-pressed={tipPercent === percent}
+                      >
+                        {percent === 0 ? "Sin propina" : `${percent}%`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 <div className="checkout-address-review">
                   <div>
-                    {dineIn ? <UtensilsCrossed size={16} /> : <MapPin size={16} />}
+                    <MapPin size={16} />
                     <span>
-                      <strong>
-                        {dineIn
-                          ? `Mesa ${details.tableNumber ?? 7} · ${tableZone(details.tableNumber ?? 7)}`
-                          : details.address}
-                      </strong>
+                      <strong>{details.address}</strong>
                       <small>
                         {details.name} · {details.phone}
-                        {dineIn ? " · Servicio en mesa" : ""}
                       </small>
                     </span>
                   </div>
@@ -1581,7 +2176,7 @@ function CheckoutFlow({
 
                 <button
                   type="submit"
-                  className="btn btn--primary btn--lg btn--full checkout-continue"
+                  className="btn btn--primary btn--confirm btn--lg btn--full checkout-continue"
                   disabled={loading}
                 >
                   {loading ? (
@@ -1596,6 +2191,23 @@ function CheckoutFlow({
                     </>
                   )}
                 </button>
+
+                <div className="checkout-trust">
+                  <span>
+                    <Banknote size={13} /> Pago al recibir
+                  </span>
+                  <span>
+                    <Clock3 size={13} /> Entrega estimada
+                  </span>
+                  <span>
+                    <MessageCircle size={13} /> Validación por WhatsApp
+                  </span>
+                </div>
+                <div className="checkout-payment-badges" aria-label="Medios de pago aceptados">
+                  <span>PSE</span>
+                  <span>Efectivo</span>
+                </div>
+
                 <p className="checkout-terms">
                   Al confirmar aceptas nuestras condiciones de servicio y política de
                   privacidad. Demo sin cobros reales.
@@ -1604,18 +2216,33 @@ function CheckoutFlow({
             )}
           </div>
 
-          <aside className="checkout-summary">
-            <div className="checkout-summary__head">
+          <aside className={`checkout-summary ${summaryOpen ? "is-open" : ""}`}>
+            <button
+              type="button"
+              className="checkout-summary__head"
+              onClick={() => setSummaryOpen((value) => !value)}
+              aria-expanded={summaryOpen}
+            >
               <span>Resumen del pedido</span>
-              <span>{lines.reduce((sum, line) => sum + line.quantity, 0)} ítems</span>
-            </div>
+              <span>
+                {lines.reduce((sum, line) => sum + line.quantity, 0)} ítems
+                <ChevronDown size={14} className="checkout-summary__chevron" />
+              </span>
+            </button>
+            <div className="checkout-summary__body">
             <div className="checkout-summary__lines">
               {lines.map((line) => (
                 <div className="checkout-line" key={`${line.productId}-${line.notes}`}>
                   <span className="checkout-line__qty">{line.quantity}×</span>
                   <div>
                     <strong>{line.product.name}</strong>
-                    {line.notes && <small>{line.notes}</small>}
+                    <LineNotesEditor
+                      notes={line.notes}
+                      compact
+                      onSave={(nextNotes) =>
+                        setCartLineNotes(line.productId, line.notes, nextNotes)
+                      }
+                    />
                   </div>
                   <span>{money(line.product.price * line.quantity)}</span>
                 </div>
@@ -1627,28 +2254,33 @@ function CheckoutFlow({
                 <span>{money(subtotal)}</span>
               </div>
               <div>
-                <span>{dineIn ? "Servicio en mesa" : "Domicilio"}</span>
-                <span>{dineIn ? "Incluido" : money(deliveryFee)}</span>
+                <span>Domicilio</span>
+                <span>{money(deliveryFee)}</span>
               </div>
+              {tipAmount > 0 && (
+                <div>
+                  <span>Propina ({tipPercent}%)</span>
+                  <span>{money(tipAmount)}</span>
+                </div>
+              )}
               <div className="checkout-summary__total">
                 <span>Total</span>
-                <strong>{money(total)}</strong>
+                <strong>
+                  <AnimatedMoney value={total} />
+                </strong>
               </div>
             </div>
-            <div className={`checkout-summary__eta ${dineIn ? "checkout-summary__eta--table" : ""}`}>
-              {dineIn ? <UtensilsCrossed size={16} /> : <Clock3 size={16} />}
+            <div className="checkout-summary__eta">
+              <Clock3 size={16} />
               <span>
-                <small>{dineIn ? "Te servimos en" : "Llegada estimada"}</small>
-                <strong>
-                  {dineIn
-                    ? `Mesa ${details.tableNumber ?? 7} · ${tableZone(details.tableNumber ?? 7)}`
-                    : "35–45 minutos"}
-                </strong>
+                <small>Llegada estimada</small>
+                <strong>35–45 minutos</strong>
               </span>
             </div>
             <div className="checkout-summary__help">
               <Phone size={14} />
-              ¿Dudas? Escríbenos al 300 123 4567
+              ¿Dudas? Escríbenos al {storeInfo.phone}
+            </div>
             </div>
           </aside>
         </form>
@@ -1657,66 +2289,295 @@ function CheckoutFlow({
   );
 }
 
-function OrderSuccess({
+export function OrderSuccess({
   order,
+  nudge,
+  skipped,
   onTrack,
   onHome,
+  onSkip,
 }: {
   order: Order;
+  nudge: number;
+  skipped: boolean;
   onTrack: () => void;
   onHome: () => void;
+  onSkip: () => void;
 }) {
-  const dineIn = order.serviceType === "dine_in";
+  const { state, confirmOrderWhatsApp } = useApp();
+  const { notify } = useToast();
+  const liveOrder = state.orders.find((item) => item.id === order.id) ?? order;
+  const dineIn = liveOrder.serviceType === "dine_in";
+  const confirmed = isWhatsappConfirmationVerified({
+    confirmedAt: liveOrder.whatsappConfirmedAt,
+    confirmedBy: liveOrder.whatsappConfirmedBy,
+  });
+  const canContinue = confirmed || skipped;
+  const [openedWhatsApp, setOpenedWhatsApp] = useState(false);
+  const [messageSent, setMessageSent] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
+  const [attention, setAttention] = useState(false);
+  const verifyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!nudge) return;
+    setSkipConfirmOpen(false);
+    verifyRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setAttention(false);
+    const raf = window.requestAnimationFrame(() => setAttention(true));
+    const timer = window.setTimeout(() => setAttention(false), 1100);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [nudge]);
+
+  const markSent = async () => {
+    if (confirmed || messageSent || confirming) return;
+    setConfirming(true);
+    try {
+      await confirmOrderWhatsApp(liveOrder.id);
+      setMessageSent(true);
+      notify("Pedido confirmado. Ya puedes seguir el estado de tu pedido.", "success");
+      onHome();
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No pudimos confirmar tu pedido. Inténtalo de nuevo.",
+        "error",
+      );
+    } finally {
+      setConfirming(false);
+    }
+  };
+
   return (
     <div className="order-success">
-      <div className="order-success__burst" aria-hidden="true">
+      <Pinata className="order-success__pinata" size={64} />
+      <div
+        className={`order-success__burst ${confirmed ? "is-confirmed" : "is-pending"}`}
+        aria-hidden="true"
+      >
         <span className="order-success__check">
-          <Check size={34} strokeWidth={2.5} />
+          {confirmed ? (
+            <Check size={34} strokeWidth={2.5} />
+          ) : (
+            <ShieldCheck size={30} strokeWidth={2.2} />
+          )}
         </span>
         {Array.from({ length: 10 }).map((_, index) => (
           <i key={index} className={`spark spark--${index + 1}`} />
         ))}
       </div>
-      <span className="eyebrow eyebrow--small">Pedido confirmado</span>
-      <h1>{dineIn ? `¡Mesa ${order.tableNumber} está lista!` : "¡Ya está en la cocina!"}</h1>
+      <span className={`eyebrow eyebrow--small ${confirmed ? "is-confirmed" : "is-pending"}`}>
+        {confirmed ? "Pedido confirmado" : "Validación pendiente"}
+      </span>
+      <h1>
+        {confirmed
+          ? dineIn
+            ? `¡Mesa ${liveOrder.tableNumber} está lista!`
+            : "¡Ya está en la cocina!"
+          : "¡Recibimos tu pedido!"}
+      </h1>
       <p>
-        Gracias, {order.customerName.split(" ")[0]}.{" "}
-        {dineIn
-          ? `Estamos preparando todo para servirte en la mesa ${order.tableNumber} (${order.tableZone}).`
-          : "Estamos preparando todo al momento. Te avisaremos cuando tu pedido salga."}
+        Gracias, {liveOrder.customerName.split(" ")[0]}.{" "}
+        {confirmed
+          ? dineIn
+            ? `Estamos preparando todo para servirte en la mesa ${liveOrder.tableNumber} (${liveOrder.tableZone}).`
+            : "Estamos preparando todo al momento. Te avisaremos cuando tu pedido salga."
+          : "Para validarlo y evitar fraudes, confirma tu pedido por WhatsApp. Es casi obligatorio."}
       </p>
       <div className="order-success__card">
         <div>
           <small>Número de pedido</small>
-          <strong>{order.code}</strong>
+          <strong>{liveOrder.code}</strong>
         </div>
         <div>
           <small>{dineIn ? "Mesa" : "Llegada estimada"}</small>
-          <strong>{dineIn ? `${order.tableNumber} · ${order.tableZone}` : "35–45 min"}</strong>
+          <strong>{dineIn ? `${liveOrder.tableNumber} · ${liveOrder.tableZone}` : "35–45 min"}</strong>
         </div>
         <div>
           <small>Total</small>
-          <strong>{money(order.total)}</strong>
+          <strong>
+            <AnimatedMoney value={liveOrder.total} />
+          </strong>
         </div>
       </div>
       <div className={`order-success__address ${dineIn ? "order-success__address--table" : ""}`}>
         {dineIn ? <UtensilsCrossed size={17} /> : <MapPin size={17} />}
         <span>
-          <strong>{orderLocation(order)}</strong>
-          <small>{dineIn ? "Servicio en mesa · Te lo llevamos recién hecho" : order.addressNotes || "Sin indicaciones adicionales"}</small>
+          <strong>{orderLocation(liveOrder)}</strong>
+          <small>{dineIn ? "Servicio en mesa · Te lo llevamos recién hecho" : liveOrder.addressNotes || "Sin indicaciones adicionales"}</small>
         </span>
       </div>
+
+      <div
+        ref={verifyRef}
+        className={`order-success__verify ${confirmed ? "is-confirmed" : ""} ${
+          attention ? "is-attention" : ""
+        }`}
+      >
+        <a
+          className={`order-success__whatsapp ${confirmed ? "is-confirmed" : ""}`}
+          href={buildRestaurantOrderWhatsAppLink(liveOrder)}
+          target="_blank"
+          rel="noreferrer"
+          onClick={() => {
+            if (!confirmed) setOpenedWhatsApp(true);
+          }}
+        >
+          <span className="order-success__whatsapp-icon">
+            <MessageCircle size={19} />
+          </span>
+          <span className="order-success__whatsapp-copy">
+            <strong>
+              {confirmed
+                ? "Pedido verificado por WhatsApp"
+                : openedWhatsApp
+                  ? "Paso 2 · envía el mensaje en WhatsApp"
+                  : "Verifica tu pedido por WhatsApp"}
+            </strong>
+            <small>
+              {confirmed
+                ? "Nuestro equipo confirmó tu pedido. Puedes consultar tu pedido aquí o en la campana de notificaciones."
+                : openedWhatsApp
+                  ? "Envía el resumen prellenado en el chat y luego confirma aquí abajo."
+                  : "Es casi obligatorio para validar tu pedido y evitar fraudes. Abre el chat y envía el resumen."}
+            </small>
+          </span>
+          <span className="order-success__whatsapp-cta">
+            {confirmed ? "Reenviar" : openedWhatsApp ? "Abrir de nuevo" : "Abrir WhatsApp"}
+            <ArrowRight size={15} />
+          </span>
+        </a>
+        {!confirmed && (
+          <div className={`order-success__verify-step ${openedWhatsApp ? "is-ready" : ""}`}>
+            {openedWhatsApp ? (
+              <>
+                <span>
+                  <ShieldCheck size={15} />
+                  ¿Ya enviaste el mensaje con el código <strong>{liveOrder.code}</strong>?
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={() => void markSent()}
+                  disabled={messageSent || confirming}
+                >
+                  <Check size={15} />
+                  {confirming
+                    ? "Confirmando pedido..."
+                    : messageSent
+                      ? "Pedido confirmado"
+                      : "Ya envié mi mensaje"}
+                </button>
+              </>
+            ) : (
+              <span>
+                <ShieldCheck size={15} />
+                Paso 1: abre WhatsApp y envía el mensaje. Después podrás confirmarlo aquí.
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {!confirmed && (
+        <div className="order-success__security-note">
+          <ShieldCheck size={15} />
+          <span>
+            <strong>Es mejor verificar tu pedido.</strong> Tu seguridad es primero:
+            verificar por WhatsApp evita fraudes y protege tu compra.
+          </span>
+        </div>
+      )}
+
+      {!canContinue && (
+        <div className="order-success__actions-hint" id="order-actions-hint">
+          <ShieldCheck size={14} />
+          {openedWhatsApp
+            ? "Pulsa «Ya envié mi mensaje» para habilitar los botones."
+            : "Verifica tu pedido por WhatsApp para habilitar estos botones."}
+        </div>
+      )}
       <div className="order-success__actions">
-        <button type="button" className="btn btn--primary btn--lg" onClick={onTrack}>
-          {dineIn ? "Ver estado en mesa" : "Seguir mi pedido"}
+        <button
+          type="button"
+          className="btn btn--primary btn--lg"
+          onClick={onTrack}
+          disabled={!canContinue}
+          aria-describedby={!canContinue ? "order-actions-hint" : undefined}
+          title={!canContinue ? "Verifica tu pedido por WhatsApp para continuar" : undefined}
+        >
+          {confirmed
+            ? dineIn
+              ? "Ver estado en mesa"
+              : "Seguir mi pedido"
+            : "Seguimiento pendiente de validación"}
           <ArrowRight size={17} />
         </button>
-        <button type="button" className="btn btn--ghost" onClick={onHome}>
+        <button
+          type="button"
+          className="btn btn--ghost"
+          onClick={onHome}
+          disabled={!canContinue}
+          aria-describedby={!canContinue ? "order-actions-hint" : undefined}
+          title={!canContinue ? "Verifica tu pedido por WhatsApp para continuar" : undefined}
+        >
           Volver al menú
         </button>
       </div>
-      <span className="order-success__note">
-        <ReceiptText size={14} /> Enviamos el resumen a tu teléfono {order.phone}
+      {!confirmed && !skipped && (
+        <div className="order-success__skip">
+          {!skipConfirmOpen ? (
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => setSkipConfirmOpen(true)}
+            >
+              Continuar sin verificar
+            </button>
+          ) : (
+            <div className="order-success__skip-box" role="alert">
+              <span className="order-success__skip-copy">
+                <ShieldCheck size={15} />
+                <span>
+                  <strong>¿Seguro? Tu pedido quedará sin verificar.</strong>
+                  <small>
+                    Para evitar fraudes, el equipo podría cancelarlo o pedirte confirmación
+                    antes de prepararlo.
+                  </small>
+                </span>
+              </span>
+              <div className="order-success__skip-actions">
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={() => setSkipConfirmOpen(false)}
+                >
+                  Volver y verificar
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={onSkip}
+                >
+                  Sí, continuar sin verificar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      <span className={`order-success__note ${confirmed ? "" : "is-required"}`}>
+        {confirmed ? <MessageCircle size={14} /> : <ShieldCheck size={14} />}
+        {confirmed
+          ? "Confirmación registrada por WhatsApp"
+          : skipped
+            ? "Pedido sin verificar · puedes verificarlo más tarde desde el seguimiento."
+            : "Es mejor verificar tu pedido por WhatsApp para tu seguridad."}
       </span>
     </div>
   );
@@ -1733,10 +2594,15 @@ function TrackingPage({
   onMenu: () => void;
   onOpenCart: () => void;
 }) {
-  const { addToCart } = useApp();
+  const { addReview, replaceCart, state } = useApp();
   const { notify } = useToast();
   const [rating, setRating] = useState(0);
+  const [reviewComment, setReviewComment] = useState("");
   const [reviewSent, setReviewSent] = useState(false);
+  const alreadyReviewed = Boolean(
+    order && state.reviews.some((review) => review.orderId === order.id),
+  );
+  const sent = reviewSent || alreadyReviewed;
 
   if (!order) {
     return (
@@ -1832,6 +2698,9 @@ function TrackingPage({
 
         <div className="tracking-grid">
           <div className="tracking-main">
+            {!order.whatsappConfirmedAt && !delivered && (
+              <WhatsAppVerifyCard order={order} />
+            )}
             <TrackingStatusCard order={order} progress={progress} delivered={delivered} />
 
             {dineIn ? (
@@ -1851,7 +2720,7 @@ function TrackingPage({
                     </small>
                   </div>
                   <div className="courier-card__actions">
-                    <a href="tel:3001234567" className="icon-button icon-button--soft" aria-label="Llamar al local">
+                    <a href="tel:3105552214" className="icon-button icon-button--soft" aria-label="Llamar al local">
                       <Phone size={16} />
                     </a>
                     <button
@@ -1928,37 +2797,56 @@ function TrackingPage({
                   <h3>¿Cómo estuvo todo?</h3>
                   <p>Tu opinión nos ayuda a que el próximo taco sepa aún mejor.</p>
                 </div>
-                {reviewSent ? (
+                {sent ? (
                   <div className="rating-card__thanks">
                     <BadgeCheck size={20} /> ¡Gracias por tu calificación!
                   </div>
                 ) : (
-                  <div className="rating-card__actions">
-                    <div className="rating-stars">
-                      {[1, 2, 3, 4, 5].map((value) => (
-                        <button
-                          key={value}
-                          type="button"
-                          className={rating >= value ? "is-active" : ""}
-                          onClick={() => setRating(value)}
-                          aria-label={`${value} estrellas`}
-                        >
-                          <Star size={23} fill={rating >= value ? "currentColor" : "none"} />
-                        </button>
-                      ))}
+                  <>
+                    <textarea
+                      className="rating-card__comment"
+                      value={reviewComment}
+                      onChange={(event) => setReviewComment(event.target.value)}
+                      placeholder="Cuéntanos qué te gustó de tu pedido (opcional)"
+                      rows={3}
+                      maxLength={280}
+                      aria-label="Comentario de la reseña"
+                    />
+                    <div className="rating-card__actions">
+                      <div className="rating-stars">
+                        {[1, 2, 3, 4, 5].map((value) => (
+                          <button
+                            key={value}
+                            type="button"
+                            className={rating >= value ? "is-active" : ""}
+                            onClick={() => setRating(value)}
+                            aria-label={`${value} estrellas`}
+                            aria-pressed={rating === value}
+                          >
+                            <Star size={23} fill={rating >= value ? "currentColor" : "none"} />
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn--primary"
+                        disabled={!rating || reviewComment.trim().length < 4}
+                        onClick={() => {
+                          void addReview({
+                            name: order.customerName,
+                            rating,
+                            comment: reviewComment.trim(),
+                            verified: true,
+                            orderId: order.id,
+                          });
+                          setReviewSent(true);
+                          notify("¡Gracias por contarnos cómo estuvo!");
+                        }}
+                      >
+                        Enviar reseña
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn--primary"
-                      disabled={!rating}
-                      onClick={() => {
-                        setReviewSent(true);
-                        notify("¡Gracias por contarnos cómo estuvo!");
-                      }}
-                    >
-                      Enviar
-                    </button>
-                  </div>
+                  </>
                 )}
               </div>
             )}
@@ -2005,7 +2893,7 @@ function TrackingPage({
                     <MessageCircle size={15} />
                     ¿Algo no te cuadra?
                   </span>
-                  <a href="tel:3001234567">Habla con nosotros</a>
+                  <a href="tel:3105552214">Habla con nosotros</a>
                 </div>
               )}
             </div>
@@ -2050,12 +2938,23 @@ function TrackingPage({
                 type="button"
                 className="btn btn--outline btn--full"
                 onClick={() => {
-                  order.items.forEach((item) => {
-                    if (stateHasProduct(item.productId)) {
-                      addToCart(item.productId, item.quantity, item.notes);
-                    }
-                  });
-                  notify("Tu pedido anterior está de nuevo en el carrito");
+                  const repeatedItems = buildCartForRepeatOrder(
+                    order.items,
+                    state.products,
+                  );
+                  const skippedUnavailableItem = hasUnavailableRepeatOrderItems(
+                    order.items,
+                    state.products,
+                  );
+                  replaceCart(repeatedItems);
+                  notify(
+                    repeatedItems.length
+                      ? skippedUnavailableItem
+                        ? "Repetimos los productos disponibles; algunos ya no están en el menú."
+                        : "Tu pedido anterior está de nuevo en el carrito."
+                      : "Los productos de ese pedido ya no están disponibles.",
+                    repeatedItems.length ? "info" : "error",
+                  );
                   onOpenCart();
                 }}
               >
@@ -2068,10 +2967,75 @@ function TrackingPage({
       </div>
     </main>
   );
+}
 
-  function stateHasProduct(id: string) {
-    return Boolean(order?.items.find((item) => item.productId === id));
-  }
+function WhatsAppVerifyCard({ order }: { order: Order }) {
+  const { confirmOrderWhatsApp } = useApp();
+  const { notify } = useToast();
+  const [openedWhatsApp, setOpenedWhatsApp] = useState(false);
+  const [messageSent, setMessageSent] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+
+  const markSent = async () => {
+    if (messageSent || confirming) return;
+    setConfirming(true);
+    try {
+      await confirmOrderWhatsApp(order.id);
+      setMessageSent(true);
+      notify("Pedido confirmado. Ya puedes seguir el estado de tu pedido.", "success");
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "No pudimos confirmar tu pedido. Inténtalo de nuevo.",
+        "error",
+      );
+    } finally {
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <div className="whatsapp-verify-card" role="region" aria-label="Verificación por WhatsApp">
+      <span className="whatsapp-verify-card__icon">
+        <ShieldCheck size={20} />
+      </span>
+      <div className="whatsapp-verify-card__copy">
+        <strong>Verifica tu pedido por WhatsApp</strong>
+        <p>
+          Para evitar pedidos fraudulentos, envía el resumen con tu código{" "}
+          <b>{order.code}</b>. Es casi obligatorio para que cocina lo prepare.
+        </p>
+        <div className="whatsapp-verify-card__actions">
+          <a
+            href={buildRestaurantOrderWhatsAppLink(order)}
+            target="_blank"
+            rel="noreferrer"
+            className="btn btn--primary btn--sm"
+            onClick={() => setOpenedWhatsApp(true)}
+          >
+            <MessageCircle size={15} />
+            {openedWhatsApp ? "Abrir WhatsApp de nuevo" : "Abrir WhatsApp"}
+          </a>
+          {openedWhatsApp && (
+            <button
+              type="button"
+              className="btn btn--outline btn--sm"
+              onClick={() => void markSent()}
+              disabled={messageSent || confirming}
+            >
+              <Check size={15} />
+              {confirming
+                ? "Confirmando pedido..."
+                : messageSent
+                  ? "Pedido confirmado"
+                  : "Ya envié el mensaje"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function TrackingStatusCard({
@@ -2140,20 +3104,28 @@ function TrackingStatusCard({
 }
 
 function ClientFooter({ onMenu, onTracking }: { onMenu: () => void; onTracking: () => void }) {
+  const { storeInfo } = useApp();
   return (
     <footer className="client-footer">
       <div className="client-footer__inner">
         <div className="client-footer__brand">
           <Brand tone="dark" />
           <p>
-            Tacos artesanales, masa nixtamalizada y fuego de verdad. Hechos en Zipaquirá,
-            servidos en mesa o entregados en tu puerta.
+            Taquería de barrio en Zipaquirá. Tacos artesanales, masa nixtamalizada y
+            fuego de verdad; entregados directo en tu puerta.
           </p>
+          <span className="client-footer__seal">
+            <i />
+            <i />
+            <i />
+            Hecho en México
+            <Cactus size={22} className="client-footer__cactus" />
+          </span>
           <div className="client-footer__social">
             <a href="https://instagram.com/domitacos" target="_blank" rel="noreferrer" aria-label="Instagram">
               <Instagram size={16} />
             </a>
-            <a href="https://wa.me/573001234567" aria-label="WhatsApp">
+            <a href={buildGeneralWhatsAppLink()} target="_blank" rel="noreferrer" aria-label="WhatsApp">
               <MessageCircle size={16} />
             </a>
           </div>
@@ -2166,13 +3138,18 @@ function ClientFooter({ onMenu, onTracking }: { onMenu: () => void; onTracking: 
         </div>
         <div className="client-footer__col">
           <span>Horario</span>
-          <p>Lunes a jueves<br />12:00 p.m. – 10:00 p.m.</p>
-          <p>Viernes a domingo<br />12:00 p.m. – 12:00 a.m.</p>
+          {parseSchedule(storeInfo.hours).map((row) => (
+            <p key={`${row.days}-${row.hours}`}>
+              {row.days}
+              <br />
+              {row.hours}
+            </p>
+          ))}
         </div>
         <div className="client-footer__col">
           <span>Encuéntranos</span>
-          <p>Calle 4 # 6-12, Centro<br />Zipaquirá, Cundinamarca</p>
-          <a href="tel:3001234567">300 123 4567</a>
+          <p>{storeInfo.address}<br />{storeInfo.city}</p>
+          <a href={`tel:${storeInfo.phone.replace(/\D/g, "")}`}>{storeInfo.phone}</a>
           <a href="mailto:hola@domitacos.co">hola@domitacos.co</a>
         </div>
       </div>
@@ -2188,34 +3165,29 @@ function ClientFooter({ onMenu, onTracking }: { onMenu: () => void; onTracking: 
 
 function MobileNav({
   page,
-  cartCount,
   activeOrder,
   onHome,
   onMenu,
   onTracking,
-  onCart,
 }: {
   page: ClientPage;
-  cartCount: number;
   activeOrder: Order | undefined;
   onHome: () => void;
   onMenu: () => void;
   onTracking: () => void;
-  onCart: () => void;
 }) {
-  const canInstall = !window.matchMedia("(display-mode: standalone)").matches;
   return (
-    <nav className={`mobile-nav ${canInstall ? "has-install" : ""}`} aria-label="Navegación móvil">
+    <nav className="mobile-nav" aria-label="Navegación móvil">
       <button
         type="button"
         className={page === "home" ? "is-active" : ""}
         onClick={onHome}
       >
-        <Home size={20} />
+        <Home size={21} />
         <span>Inicio</span>
       </button>
       <button type="button" onClick={onMenu}>
-        <UtensilsCrossed size={20} />
+        <UtensilsCrossed size={21} />
         <span>Menú</span>
       </button>
       <button
@@ -2224,28 +3196,10 @@ function MobileNav({
         onClick={onTracking}
       >
         <span className="mobile-nav__icon-wrap">
-          <Bike size={20} />
+          <Bike size={21} />
           {activeOrder && activeOrder.status !== "delivered" && <i className="mobile-nav__dot" />}
         </span>
         <span>Pedido</span>
-      </button>
-      {canInstall && (
-        <button
-          type="button"
-          className="mobile-nav__install"
-          onClick={() => window.dispatchEvent(new Event("domitacos:install"))}
-          aria-label="Instalar DomiTacos como aplicación"
-        >
-          <Download size={20} />
-          <span>Instalar</span>
-        </button>
-      )}
-      <button type="button" onClick={onCart} className="mobile-nav__cart">
-        <span className="mobile-nav__icon-wrap">
-          <ShoppingBag size={20} />
-          {cartCount > 0 && <b>{cartCount}</b>}
-        </span>
-        <span>Carrito</span>
       </button>
     </nav>
   );
